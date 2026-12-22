@@ -1,10 +1,14 @@
 # Strix Halo TP
 
-**One or two Ryzen AI Max+ 395 PCs, Windows and ROCm.** Run Qwen4 locally or split DeepSeek across two GPUs over USB4. Includes separate experimental llama.cpp patches for loading layer-split weights and for tensor parallelism (TP).
+**One or two Ryzen AI Max+ 395 PCs, Windows and ROCm.** Run Qwen4 locally or split DeepSeek across two GPUs over USB4. Includes separate experimental llama.cpp patches for reading the RPC cache, loading mapped weights and tensor parallelism (TP).
 
 [中文说明](README.zh-CN.md) · [Reproduction guide](GUIDE.md) · [Measurements](RESULTS.md) · [CSV](results.csv) · [Patch](q4-tp-overlap.patch)
 
-**New measurements** — [Python and SQL](RESULTS.md#coding) · [DeepSeek layer placement](RESULTS.md#deepseek-layer-sweep) · [24 requests](layer-runs.csv). Starting the layers on the peer and finishing on the coordinator brought DeepSeek quote decoding from 15.68 to **20.50 tokens/s**. The first quote still took 3.76 s including prompt processing.
+**DeepSeek cached start on Windows** — Time to ready fell from **7 min 43 s to 3 min 7 s** with the same two machines, 256K context and populated RPC cache. Use the stock coordinator with direct I/O and the [optional streaming reader](GUIDE.md#optional-peer-cache-reader) on the peer. [Startup measurements](RESULTS.md#faster-cached-starts) · [Draft settings](RESULTS.md#draft-settings) · [Request data](startup-runs.csv)
+
+**DSpark on vs off** — With depth 3 the same Python and SQL answers took **14.40 s combined**, down from 27.02 s with the drafter disabled. Both passed all fixtures. The nine-request mix took 73.74 s vs 103.30 s, with some variation in prose length.
+
+**Earlier measurements** — [Python and SQL](RESULTS.md#coding) · [DeepSeek layer placement](RESULTS.md#deepseek-layer-sweep) · [24 requests](layer-runs.csv). Starting the layers on the peer and finishing on the coordinator brought DeepSeek quote decoding from 15.68 to **20.50 tokens/s**. The first quote still took 3.76 s including prompt processing.
 
 On the Python task, single Qwen4 took 4.01 s and dual DeepSeek 8.61 s. Both passed all 100 inputs. On SQL, DeepSeek returned one correct statement in 6.63 s. Qwen4 took 10.75 s and corrected its own failed first query in the same reply. [See the fixture scores](coding/results.csv).
 
@@ -35,15 +39,16 @@ On a fixed 162-token Qwen4 laptop-inspection answer, the TP patch took dual-mach
 | Qwen4-35B-A3B UD-Q4_K_XL | **Single 395** | **44.67 tok/s** | **1.48 s** |
 | Same Qwen4, comparison | Two 395s, 50:50 layer split | 33.33 tok/s | 2.46 s |
 | Same Qwen4, comparison | Two 395s, patched TP | 18.12 tok/s | 3.55 s |
-| DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS | **Two 395s, peer first 20:21 + staging + DSpark** | **20.50 tok/s** | 3.76 s |
+| DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS | **Two 395s, peer first 20:21 + direct I/O + DSpark 3** | **20.95 tok/s** | 1.90 s |
+| Same DeepSeek, earlier sweep | Two 395s, peer first 20:21 + staging + DSpark | 20.50 tok/s | 3.76 s |
 | Same DeepSeek, historical comparison | Two 395s, 55:45 layer split + DSpark | 15.71 tok/s | 2.85 s |
 | Same DeepSeek, comparison | Two 395s, patched TP + DSpark | 16.28 tok/s | 3.17 s |
 
-Same Chinese quote prompt, same quantization within each model, 256K configured. Qwen4 generated 60, 64 and 43 tokens respectively, so response times include a length difference. DeepSeek generated 26 tokens in each case. Its weights outside the lazy table alone occupy about 154 GiB. We have no single-128-GiB DeepSeek result for this configuration. Do not compare different models as a speedup.
+Same Chinese quote prompt, same quantization within each model, 256K configured. The direct I/O row followed the coding requests. The other rows had a shorter warmup, which can affect prompt time. Qwen4 generated 60, 64 and 43 tokens respectively. DeepSeek generated 26 tokens in each case. Its weights outside the lazy table alone occupy about 154 GiB. We have no single-128-GiB DeepSeek result for this configuration. Do not compare different models as a speedup.
 
 ## What to run
 
-Use the [Windows guide](GUIDE.md) with **llama.cpp b12973**. Single-machine inference needs only the stock package. For the staged loader use `-Variant Layer` and `-StageWeights`. Build the patched `ggml-base.dll` for a separate coordinator directory. Keep the peer on stock b12973. The scripts do not install drivers, change firmware or download models.
+Use the [Windows guide](GUIDE.md) with **llama.cpp b12973**. Single-machine inference needs only the stock package. For the streaming reader build `-Variant PeerStream` and use `-StreamCache` on the peer with `-DirectIO` on the coordinator. The earlier staged loader uses `-Variant Layer` and `-StageWeights` on the coordinator. The scripts do not install drivers, change firmware or download models.
 
 > [!WARNING]
 > Upstream [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/blob/b12973/tools/rpc/README.md) is experimental and insecure. Use two trusted, isolated test systems on a dedicated link. Never expose RPC to the internet, shared LANs or sensitive workloads.

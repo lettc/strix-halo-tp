@@ -1,0 +1,149 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index fe1a602..52fe0da 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -25,6 +25,9 @@
+ #include <filesystem>
+ #include <algorithm>
+ #include <atomic>
++#ifdef _WIN32
++#include "strix-stream.h"
++#endif
+ 
+ namespace fs = std::filesystem;
+ 
+@@ -2081,6 +2084,35 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
+         return false;
+     }
+ 
++#ifdef _WIN32
++    static const bool stream = [] {
++        const char * flag = std::getenv("STRIX_STREAM_CACHE");
++        return flag && std::strcmp(flag, "1") == 0;
++    }();
++    if (stream && cache_dir && request.offset == 0 && ggml_is_contiguous(tensor)) {
++        const size_t bytes = ggml_nbytes(tensor);
++        if (bytes >= (32u << 20) && bytes % 4096 == 0 && bytes <= (2ull << 30) &&
++            rpc_check_region(__func__, tensor, 0, bytes) &&
++            std::strncmp(ggml_backend_buffer_name(tensor->buffer), "ROCm", 4) == 0) {
++            char id[17];
++            snprintf(id, sizeof(id), "%016" PRIx64, request.hash);
++            const fs::path file = fs::path(cache_dir) / id;
++            const auto start = std::chrono::steady_clock::now();
++            if (strix::stream_file(file.c_str(), bytes, [tensor](const void * data, size_t offset, size_t len) {
++                ggml_backend_tensor_set(tensor, data, offset, len);
++            })) {
++                const auto elapsed = std::chrono::steady_clock::now() - start;
++                LOG_INFO("Strix streamed %zu bytes in %.3f s\n", bytes, std::chrono::duration<double>(elapsed).count());
++                response.result = 1;
++                return true;
++            }
++            // A failed read may have uploaded a prefix. Request all the data
++            // from the client instead of accepting an incomplete cache entry.
++            response.result = 0;
++            return true;
++        }
++    }
++#endif
+     std::vector<uint8_t> cached_file;
+     if (!get_cached_file(request.hash, cached_file)) {
+         LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", hash: 0x%" PRIx64 ", cache miss\n",
+diff --git a/ggml/src/ggml-rpc/strix-stream.h b/ggml/src/ggml-rpc/strix-stream.h
+new file mode 100644
+index 0000000..3be20a9
+--- /dev/null
++++ b/ggml/src/ggml-rpc/strix-stream.h
+@@ -0,0 +1,93 @@
++#pragma once
++
++// Windows, trusted local cache only. No RPC protocol or key changes.
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <cstdint>
++#include <cstddef>
++
++namespace strix {
++// Use an independent event for each outstanding read. The consumer must be
++// synchronous. If any read fails the caller must replace the entire tensor.
++template<class Consumer>
++bool stream_file(const wchar_t * path, size_t bytes, Consumer consume) {
++    constexpr DWORD chunk = 8u << 20;
++    constexpr size_t slots = 4;
++    if (!bytes || bytes % 4096 != 0) {
++        return false;
++    }
++    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
++                              FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr);
++    if (file == INVALID_HANDLE_VALUE) {
++        return false;
++    }
++    LARGE_INTEGER length = {};
++    if (!GetFileSizeEx(file, &length) || length.QuadPart != static_cast<LONGLONG>(bytes)) {
++        CloseHandle(file);
++        return false;
++    }
++    auto * mem = static_cast<uint8_t *>(VirtualAlloc(nullptr, slots * chunk,
++                                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++    if (!mem) {
++        CloseHandle(file);
++        return false;
++    }
++    struct entry {
++        OVERLAPPED op;
++        DWORD want;
++        bool busy;
++    } queue[slots] = {};
++    auto submit = [&](size_t i, size_t pos) {
++        auto & q = queue[i];
++        q.op = {};
++        q.op.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        if (!q.op.hEvent) {
++            return false;
++        }
++        q.op.Offset     = static_cast<DWORD>(pos);
++        q.op.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(pos) >> 32);
++        q.want = static_cast<DWORD>(bytes - pos < chunk ? bytes - pos : chunk);
++        q.busy = ReadFile(file, mem + i * chunk, q.want, nullptr, &q.op) ||
++                 GetLastError() == ERROR_IO_PENDING;
++        return q.busy;
++    };
++    bool ok = true;
++    for (size_t i = 0; i < slots && i * chunk < bytes && ok; ++i) {
++        ok = submit(i, i * chunk);
++    }
++    for (size_t pos = 0; pos < bytes && ok; pos += chunk) {
++        const size_t i = (pos / chunk) % slots;
++        auto & q = queue[i];
++        DWORD got = 0;
++        ok = GetOverlappedResult(file, &q.op, &got, TRUE) && got == q.want;
++        q.busy = false;
++        CloseHandle(q.op.hEvent);
++        q.op.hEvent = nullptr;
++        if (ok) {
++            consume(mem + i * chunk, pos, got);
++            const size_t next = pos + slots * chunk;
++            if (next < bytes) {
++                ok = submit(i, next);
++            }
++        }
++    }
++    // Even on a partial failure, retain buffers and OVERLAPPED until completion.
++    for (auto & q : queue) {
++        if (q.busy) {
++            DWORD ignored;
++            GetOverlappedResult(file, &q.op, &ignored, TRUE);
++        }
++        if (q.op.hEvent) {
++            CloseHandle(q.op.hEvent);
++        }
++    }
++    VirtualFree(mem, 0, MEM_RELEASE);
++    CloseHandle(file);
++    return ok;
++}
++} // namespace strix

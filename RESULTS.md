@@ -2,11 +2,43 @@
 
 [Overview](README.md) · [Raw numeric summary](results.csv) · [Test prompts](Benchmark.ps1)
 
+## Faster cached starts
+
+We kept the DeepSeek checkpoint, 20/21 peer-first placement, 256K context and USB4 link unchanged. The peer's RPC disk cache already contained the weights for this placement. Each row started a new coordinator and peer process, with no reboot. The operating system's file cache may differ. The times exclude starting the peer. Readiness is polled every few seconds, so small differences are noise.
+
+| Coordinator loader | Peer cache reader | Draft depth | Ready | Loading TX | Requests |
+|---|---|---:|---:|---:|---|
+| Staged mmap | Stock | 3 | 462.62 s | 512.47 MB | Earlier coding run |
+| Staged mmap | Streaming | 3 | 387.47 s | 512.49 MB | Six office requests |
+| Direct I/O | Streaming | 5 | 187.19 s | 512.47 MB | Coding then office |
+| Direct I/O | Streaming | 3 | 187.19 s | 512.46 MB | Coding then office |
+
+At depth 3, time to ready fell by about **275 seconds (60%)**. The first change was an optional peer-side DLL. Instead of reading a complete large cache file into a new vector, the peer overlaps four 8 MiB reads with synchronous GPU uploads. For the staged run it streamed 122 files totaling 71.16 GB. The per-file times summed to 25.69 seconds. This sum excludes time waiting for the coordinator. The next change used the stock coordinator's `-lm dio -lzm on` setting, which kept the large embedding table lazy and avoided staging mapped weight pages. All six office replies at depth 3 matched the original peer-first run exactly. The read mode also changes the order in which weights are loaded. We did not isolate compiler, cache state or run-order effects.
+
+Loading TX barely changed. The main files still live on the coordinator, which still reads remote weights and computes the upstream cache keys. The peer also reads its cached weights locally. A cold peer or a new layer placement may transfer tens of GB more. See the [Windows instructions](GUIDE.md#optional-peer-cache-reader) and [per-request data](startup-runs.csv).
+
+## Draft settings
+
+The Q8_0 [DSpark file](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark/README.md) is the checkpoint's optional block drafter. This experiment compares loading that 7.98 GB file with omitting it. Every row used the same direct I/O coordinator, streaming peer, 20/21 layer split, temperature 0, 256K context and nine requests. Use the [reproduction guide](GUIDE.md#choose-a-preset) for the exact switches.
+
+| Draft | Ready (s) | Python tok/s | SQL tok/s | Quote tok/s | Guide tok/s | Nine requests (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| Off | 184.10 | 12.48 | 12.51 | 12.38 | 12.37 | 103.30 |
+| **Depth 3** | 187.19 | 28.10 | **27.61** | **20.95** | **15.42** | **73.74** |
+| Depth 5 | 187.19 | 28.97 | 22.74 | 18.12 | 11.02 | 101.24 |
+| Depth 5, confidence threshold 0.5 | 187.20 | **29.59** | 23.81 | 20.40 | 13.42 | 80.67 |
+
+Depth 3 had the shortest total time in this mix. For the two coding tasks, all four settings returned identical code (168 Python and 121 SQL tokens) and passed 100 Python and 8 SQLite fixtures. Prompt plus decode for these two requests fell from 27.02 s without a drafter to 14.40 s at depth 3. The same setting accepted 123/132 proposed tokens for Python and 87/99 for SQL. The deeper draft accepted 139/140 for Python but only 368/1700 for the guide. Adding the cutoff reduced guide proposals to 388 and accepted 268. The higher acceptance fraction alone did not produce the fastest response.
+
+The nine timings sum server prompt and decode time including the math requests. They exclude startup. One run per setting, in the order shown in [startup-runs.csv](startup-runs.csv). The first CSV run covers only the six office prompts and uses the staged coordinator. The four direct I/O runs generated different guide lengths (689, 658, 709 and 640 tokens in table order). Combined times reflect both length and speed. The small ready-time gap between draft on and off is within one health-poll interval. No power-cycle or full 256K input test.
+
+Per-request timings and truncation flags come from the server logs, rounded to their printed precision. `truncated=0` reports the server slot flag. The final no-draft run ended before its whole-run TX counter was collected, so that field is empty. The other TX fields and startup times are repeated within a run. The first five no-draft answers were checked directly. For the last four we recovered timing and slot status only.
+
 ## Test conditions
 
 One pair of Ryzen AI Max+ 395 PCs, each with 128 GiB unified memory and Radeon 8060S, AMD Windows driver 32.0.23027.2005, 96 GiB graphics allocation. One USB4 link negotiated at 20 Gbit/s, IPv4 MTU 9000, TCP. The coordinator used its local ROCm GPU and a single remote ROCm GPU through RPC. The machines swapped roles for the two models because of file placement.
 
-Base revision [b12973, 59b716523](https://github.com/ggml-org/llama.cpp/tree/59b716523f1ba73be12a9f0f51eb4c072b7fa523). Patched builds changed ggml-base on the coordinator only. TP used equal weights, one slot, 262,144 context, F16 K/V, Flash Attention on, 256 batch and 128 microbatch. Temperature 0, reasoning off. No draft model for Qwen4.
+Base revision [b12973, 59b716523](https://github.com/ggml-org/llama.cpp/tree/59b716523f1ba73be12a9f0f51eb4c072b7fa523). Earlier TP and staged-loader builds changed ggml-base on the coordinator. The new streaming reader changes ggml-rpc on the peer. TP used equal weights, one slot, 262,144 context, F16 K/V, Flash Attention on, 256 batch and 128 microbatch. Temperature 0, reasoning off. No draft model for Qwen4.
 
 Each request had a fresh messages array. The three requests shared a server session and could reuse prompt cache. They asked for 37 + 58, a purchase total and remaining budget, then a five-item laptop acceptance checklist. The six-request run added a buying guide, the quote again and the arithmetic again. Output limits were 256 and 1,050 respectively. **We did not test a full 256K prompt.**
 

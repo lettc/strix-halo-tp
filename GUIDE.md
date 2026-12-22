@@ -14,15 +14,30 @@ $first = Read-Host 'Qwen4 first GGUF'
 .\Start-USB4.ps1 -Role Single -Bin $bin -Model $first
 ```
 
-**DeepSeek on two machines.** Start the stock [peer](#peer). To reproduce the faster layer run, prepare a [Layer build](#optional-coordinator-builds) in a separate coordinator directory. Select that copy below. The peer handles the first group of layers. The final layers and the separate DSpark draft share the coordinator GPU.
+**DeepSeek on two machines.** For the new startup measurements use the [streaming peer](#optional-peer-cache-reader) and stock b12973 on the coordinator. The peer handles the first group of layers. The final layers and the separate DSpark draft share the coordinator GPU.
 
 ```powershell
 $bin = Read-Host 'Coordinator b12973 directory'
 $peerIP = Read-Host 'Peer USB4 IPv4'
 $first = Read-Host 'DeepSeek first GGUF'
 $draftFile = Read-Host 'DSpark Q8_0 GGUF'
-.\Start-USB4.ps1 -Role Coordinator -Mode Layer -Bin $bin -Other $peerIP -Model $first -Draft $draftFile -DraftDepth 3 -Placement PeerFirst -StageWeights
+.\Start-USB4.ps1 -Role Coordinator -Mode Layer -Bin $bin -Other $peerIP -Model $first -Draft $draftFile -DraftDepth 3 -Placement PeerFirst -DirectIO
 ```
+
+`-DirectIO` selects `-lm dio -lzm on`. Check for `init_direct_io` on each GGUF, `load_mode = dio`, lazy loading of the large embedding tensor and the intended context size. Windows may fall back to buffered reads on unsupported storage. To reproduce the earlier staged run use a separate [Layer build](#optional-coordinator-builds) and replace `-DirectIO` with `-StageWeights`. Never enable both. Use the [stock peer](#peer) for the original control or the streaming peer to isolate the reader change.
+
+To compare draft settings, restart both processes for each row. Use the same `-DirectIO` command above, replacing only the draft arguments.
+
+| Test | Coordinator draft arguments |
+|---|---|
+| No draft | Omit both `-Draft` and `-DraftDepth` |
+| Depth 3 | `-Draft $draftFile -DraftDepth 3` |
+| Depth 5 | `-Draft $draftFile -DraftDepth 5` |
+| Depth 5 with confidence cutoff | `-Draft $draftFile -DraftDepth 5 -GateDraft` |
+
+The [DSpark Q8_0 file](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark/README.md) is the optional drafter extracted from this checkpoint. Our b12973 experiments set `-devd ROCm0` on this particular peer-first split, which places the output on the coordinator. The model packager recommends automatic device selection in general. Avoid assuming this placement works on other splits or versions. `-GateDraft` passes `--spec-draft-p-min 0.5` to the confidence head on the tested draft. Verify the startup log and acceptance counts.
+
+In a second shell use `.\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers` once per launch. This sends three coding-suite requests followed by the six-request office sequence. Each HTTP request has a fresh chat history. The server can still reuse prompt cache. See [coding checks](#coding-checks) for manual verification.
 
 For either preset, run `.\Benchmark.ps1 -ModelAlias tp-test -Soak -PrintAnswers` in another shell after the server reports ready. Stop the server before switching configurations. The HTTP endpoint is local to that machine. Add `-Preview` to the Single or Coordinator command to print the arguments without touching the network or starting a process.
 
@@ -91,7 +106,7 @@ Use one model you have obtained and verified independently. The entire set of sh
 
 Read the [upstream RPC warning](https://github.com/ggml-org/llama.cpp/blob/b12973/tools/rpc/README.md). Only use a dedicated link between trusted test PCs. RPC has no application-level authentication. Check for pre-existing broad allow rules. Never approve a broad firewall exception.
 
-On the peer, use elevated PowerShell for the temporary firewall rule. Use the original b12973 directory. Each prompt asks for the **other PC's** USB4 address.
+On the peer, use elevated PowerShell for the temporary firewall rule. For the stock control use the original b12973 directory. Each prompt asks for the **other PC's** USB4 address.
 
 ```powershell
 $stock = Read-Host 'Peer b12973 directory'
@@ -101,6 +116,24 @@ $coordinatorIP = Read-Host 'Coordinator USB4 IPv4'
 ```
 
 The peer listens on its USB4 address, TCP port 50195. The script restricts the temporary rule to the selected adapter, executable, port and peer pair. The `-c` option enables the upstream disk cache. Check disk space on both machines. For the large model the cache alone can consume tens of GB.
+
+## Optional peer cache reader
+
+Use a separate copy of the stock b12973 peer installation. On the build machine, run
+
+```powershell
+pwsh -NoProfile -File .\Build-Q4TP.ps1 -Variant PeerStream
+```
+
+This applies [peer-stream.patch](peer-stream.patch), builds the RPC module and runs [a byte comparison](tests/stream.cpp) on temporary files. Install only the resulting **ggml-rpc.dll** in the peer test copy. Keep the peer's original ggml-base.dll. On the peer start the test copy with
+
+```powershell
+$peerTest = Read-Host 'Peer test directory'
+$coordinatorIP = Read-Host 'Coordinator USB4 IPv4'
+.\Start-USB4.ps1 -Role Peer -Bin $peerTest -Other $coordinatorIP -StreamCache
+```
+
+Use the same Windows account, disk cache and layer placement between runs. The flag sets `STRIX_STREAM_CACHE=1` for the peer process. Confirm `Strix streamed` lines on the peer during a repeat load. A stock DLL ignores this setting. The fast path is for complete, contiguous ROCm weights, 32 MiB to 2 GiB and aligned to 4 KiB. Four outstanding 8 MiB reads share a 32 MiB buffer pool. The upstream cache key and network protocol stay unchanged. The reader requests retransmission on a missing file, size mismatch or I/O error. It relies on the upstream cache contents and cannot detect same-size corruption. Use only a trusted local cache. Unsupported storage may cause repeated misses. Omit the flag or return to the stock copy to disable.
 
 ## TP coordinator and benchmark
 

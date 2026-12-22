@@ -12,6 +12,7 @@ try {
     function Invoke-RestMethod {
         param($Uri,$Method,[switch]$NoProxy,$MaximumRedirection,$ContentType,$Body,$TimeoutSec)
         $x=[Text.Encoding]::UTF8.GetString($Body)|ConvertFrom-Json
+        if($state.ContainsKey('limits')){$state.limits.Add($x.max_tokens)}
         if($x.model -ne 'tp-test' -or $x.messages.Count -ne 1 -or $x.temperature -ne 0){throw 'request format'}
         $ans=switch -Regex ($x.messages[0].content){
             '^仅' {'95'}
@@ -30,16 +31,30 @@ try {
     if($a.Count -ne 3 -or $b.Count -ne 6){throw 'benchmark count'}
     $c=@(& .\Benchmark.ps1 -ModelAlias tp-test -Coding)
     if($c.Count -ne 3 -or !$c[1].plain_format -or !$c[2].plain_format){throw 'code format'}
+    $state.limits=[Collections.Generic.List[int]]::new()
+    $combined=@(& .\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak)
+    if(($combined.workload -join ',') -ne 'math,python,sql,math,quote,checklist,guide,quote,math'){throw 'combined sequence'}
+    if(($state.limits -join ',') -ne '768,768,768,1050,1050,1050,1050,1050,1050'){throw 'combined limits'}
+    $state.Remove('limits')
     $state.wrapped=$true
     $w=@(& .\Benchmark.ps1 -ModelAlias tp-test -Coding)
     if($w[2].plain_format){throw 'explanation accepted as SQL'}
     $state.bad=$true
     try{$null=& .\Benchmark.ps1 -ModelAlias tp-test;throw 'failed negative test'}catch{if($_.Exception.Message -notlike '*checks failed*'){throw}}
-    "syntax OK; smoke 3; soak 6; coding 3; invalid outputs rejected"
+    "syntax OK; smoke 3; soak 6; coding 3; combined 9; invalid outputs rejected"
     $csv=Import-Csv .\results.csv
     if($csv.Count -lt 14){throw 'csv'}
     if(@(Import-Csv .\layer-runs.csv).Count -ne 24){throw 'layer sweep CSV'}
     if(@(Import-Csv .\coding\results.csv).Count -ne 4){throw 'coding CSV'}
+    $startup=Import-Csv .\startup-runs.csv
+    if($startup.Count -ne 42){throw 'startup CSV'}
+    foreach($item in $startup){
+        $seconds=([double]$item.prompt_ms+[double]$item.decode_ms)/1000
+        if($item.truncated -ne '0' -or [math]::Abs($seconds-[double]$item.request_seconds) -gt 0.00051){throw 'invalid request'}
+        if($item.run_tx_bytes -and [long]$item.load_tx_bytes -gt [long]$item.run_tx_bytes){throw 'invalid TX'}
+        if($item.draft_depth -eq '0' -and $item.draft_proposed){throw 'unexpected proposals'}
+        if([int]$item.draft_accepted -gt [int]$item.draft_proposed){throw 'invalid draft counts'}
+    }
     foreach($m in (Get-ChildItem *.md)){
         foreach($link in [regex]::Matches((Get-Content $m -Raw -Encoding utf8),'\]\(([^)]+)\)')){
             $target=$link.Groups[1].Value.Split('#')[0]
@@ -55,6 +70,13 @@ try {
         if($x -contains '--rpc' -or $x -notcontains 'ROCm0' -or $x -notcontains '262144'){throw 'single'}
         $argsForTest=@{Role='Coordinator';Bin=$tmp.FullName;Model=$fake.FullName;Preview=$true}
         $peer=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -StageWeights) -join ' '
+        $direct=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DraftDepth 5 -DirectIO) -join ' '
+        if(!$direct.Contains('-lm dio -lzm on') -or !$direct.Contains('--spec-draft-n-max 5')){throw 'direct'}
+        $gated=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DraftDepth 5 -DirectIO -GateDraft) -join ' '
+        if(!$gated.Contains('--spec-draft-p-min 0.5') -or $direct.Contains('--spec-draft-p-min')){throw 'confidence threshold'}
+        try{& .\Start-USB4.ps1 @argsForTest -GateDraft;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*DraftDepth 5*'){throw}}
+        try{& .\Start-USB4.ps1 @argsForTest -StreamCache;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*peer only*'){throw}}
+        try{& .\Start-USB4.ps1 @argsForTest -StageWeights -DirectIO;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*without StageWeights*'){throw}}
         $hostFirst=(& .\Start-USB4.ps1 @argsForTest -Placement HostFirst) -join ' '
         $tensor=(& .\Start-USB4.ps1 @argsForTest -Mode Tensor) -join ' '
         if(!$peer.Contains('-dev RPC0,ROCm0 -sm layer -ts 20,21') -or !$peer.Contains('-devd ROCm0 -ngld 99 --spec-draft-n-max 3')){throw 'peer first'}

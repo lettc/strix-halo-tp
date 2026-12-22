@@ -7,7 +7,10 @@ param(
     [ValidateSet('Layer','Tensor')][string]$Mode='Layer',
     [ValidateSet('PeerFirst','HostFirst')][string]$Placement='PeerFirst',
     [ValidateRange(1,5)][int]$DraftDepth=3,
+    [switch]$GateDraft,
     [switch]$StageWeights,
+    [switch]$StreamCache,
+    [switch]$DirectIO,
     [string]$Model,
     [string]$Draft,
     [ValidateRange(1024,65535)][int]$RpcPort=50195,
@@ -15,6 +18,13 @@ param(
     [switch]$Preview
 )
 $ErrorActionPreference='Stop'
+if($GateDraft -and (!$Draft -or $DraftDepth -ne 5 -or $Role -ne 'Coordinator' -or $Mode -ne 'Layer')){
+    throw 'GateDraft requires a Layer coordinator and a DSpark draft with -DraftDepth 5'
+}
+if($StreamCache -and $Role -ne 'Peer'){throw 'StreamCache is for the peer only'}
+if($DirectIO -and ($StageWeights -or $Role -ne 'Coordinator' -or $Mode -ne 'Layer')){
+    throw 'DirectIO requires the Layer coordinator without StageWeights'
+}
 if($PSBoundParameters.ContainsKey('Placement') -and ($Role -ne 'Coordinator' -or $Mode -ne 'Layer')){
     throw 'Placement is for the Layer coordinator only'
 }
@@ -55,12 +65,15 @@ if($Role -eq 'Peer'){
     $exe=(Get-Item -LiteralPath (Join-Path $root 'ggml-rpc-server.exe')).FullName
     if($Check){'Peer files and route OK';return}
     $rule='StrixHaloTP-'+[guid]::NewGuid().ToString('N')
+    $priorCache=$env:STRIX_STREAM_CACHE
     try {
+        $env:STRIX_STREAM_CACHE=if($StreamCache){'1'}else{'0'}
         New-NetFirewallRule -Name $rule -DisplayName $rule -LocalAddress $local -RemoteAddress $remote -InterfaceAlias $link.alias -Direction Inbound -Action Allow -Protocol TCP -LocalPort $RpcPort -Program $exe | Out-Null
         Write-Host "Temporary firewall rule $rule"
         & $exe -H $local -p $RpcPort -d ROCm0 -c
         if($LASTEXITCODE){throw "RPC exited with $LASTEXITCODE"}
     } finally {
+        $env:STRIX_STREAM_CACHE=$priorCache
         Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
         if(Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue){Write-Warning "Remove leftover rule $rule"}
     }
@@ -81,7 +94,11 @@ if($Role -eq 'Peer'){
             }else{
                 $options+=@('-dev','ROCm0,RPC0','-sm','layer','-ts','55,45')
             }
-            $options+=@('-lm','mmap','-lzm','auto','-fa','auto')
+            if($DirectIO){
+                $options+=@('-lm','dio','-lzm','on','-fa','auto')
+            }else{
+                $options+=@('-lm','mmap','-lzm','auto','-fa','auto')
+            }
         }else{
             $options+=@('-dev','ROCm0,RPC0','-sm','tensor','-ts','1,1','-ctk','f16','-ctv','f16','-lm','none','-lzm','on','-fa','on')
         }
@@ -89,6 +106,7 @@ if($Role -eq 'Peer'){
     if($Draft){
         $options+=@('--spec-type','draft-dspark','-md',(Get-Item -LiteralPath $Draft).FullName,
                     '-devd','ROCm0','-ngld','99','--spec-draft-n-max',"$DraftDepth")
+        if($GateDraft){$options+=@('--spec-draft-p-min','0.5')}
     }
     if($Preview){return $options}
     if($Check){Write-Host "$Role command checked";return}

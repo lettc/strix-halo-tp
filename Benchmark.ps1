@@ -19,17 +19,19 @@ if($Soak){
 }
 $limit = if($Soak){1050}else{256}
 if($Coding){
-    if($Soak){throw 'Use -Soak and -Coding in separate sessions'}
-    $cases=@($cases[0])+@(Get-Content "$PSScriptRoot/coding/prompts.json" -Raw -Encoding utf8|ConvertFrom-Json)
-    $limit=768
+    $codingCases=@($cases[0])+@(Get-Content "$PSScriptRoot/coding/prompts.json" -Raw -Encoding utf8|ConvertFrom-Json)
+    if($Soak){$cases=$codingCases+$cases}else{$cases=$codingCases}
 }
 $errorsFound = 0
+$index = 0
 foreach($item in $cases){
+    $index++
+    $maxTokens=if($Coding -and $index -le 3){768}else{$limit}
     $req=@{
         model=$ModelAlias
         messages=@(@{role='user';content=$item.prompt})
         temperature=0
-        max_tokens=$limit
+        max_tokens=$maxTokens
         stream=$false
     } | ConvertTo-Json -Depth 6
     $res=Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/v1/chat/completions" -NoProxy -MaximumRedirection 0 -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($req)) -TimeoutSec 600
