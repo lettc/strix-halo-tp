@@ -1,7 +1,7 @@
 #Requires -Version 7.2
 # Build one b12973 test library without replacing any installed library.
 [CmdletBinding()]
-param([ValidateSet('Tensor','Layer','PeerStream')][string]$Variant='Tensor')
+param([ValidateSet('Tensor','Layer','PeerStream','Pipeline')][string]$Variant='Tensor')
 $ErrorActionPreference='Stop'
 $vswhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -21,9 +21,14 @@ try{
     $diff=switch($Variant){
         'Layer' {'layer-stage.patch'}
         'PeerStream' {'peer-stream.patch'}
+        'Pipeline' {'rpc-pipeline.patch'}
         'Tensor' {'q4-tp-overlap.patch'}
     }
-    $target=if($Variant -eq 'PeerStream'){'ggml-rpc'}else{'ggml-base'}
+    $target=switch($Variant){
+        'PeerStream' {'ggml-rpc'}
+        'Pipeline' {'llama'}
+        default {'ggml-base'}
+    }
     git -C llama.cpp-b12973 apply "$PSScriptRoot\$diff"
     if($LASTEXITCODE){throw 'source patch failed'}
     $build='call "%VCQ4%" >nul && cmake -S llama.cpp-b12973 -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DGGML_RPC=ON -DGGML_CCACHE=OFF >config.log 2>&1 && cmake --build build --target @TARGET@ -j 6 >build.log 2>&1'.Replace('@TARGET@',$target)

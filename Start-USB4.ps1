@@ -11,6 +11,8 @@ param(
     [switch]$StageWeights,
     [switch]$StreamCache,
     [switch]$DirectIO,
+    [switch]$Pipeline,
+    [switch]$AutoDraft,
     [string]$Model,
     [string]$Draft,
     [ValidateRange(1024,65535)][int]$RpcPort=50195,
@@ -18,6 +20,10 @@ param(
     [switch]$Preview
 )
 $ErrorActionPreference='Stop'
+if($Pipeline -and !$DirectIO){throw 'Pipeline requires -DirectIO on the Layer coordinator'}
+if($AutoDraft -and (!$Draft -or $Role -ne 'Coordinator' -or $Mode -ne 'Layer')){
+    throw 'AutoDraft requires a Layer coordinator and -Draft'
+}
 if($GateDraft -and (!$Draft -or $DraftDepth -ne 5 -or $Role -ne 'Coordinator' -or $Mode -ne 'Layer')){
     throw 'GateDraft requires a Layer coordinator and a DSpark draft with -DraftDepth 5'
 }
@@ -104,18 +110,22 @@ if($Role -eq 'Peer'){
         }
     }
     if($Draft){
-        $options+=@('--spec-type','draft-dspark','-md',(Get-Item -LiteralPath $Draft).FullName,
-                    '-devd','ROCm0','-ngld','99','--spec-draft-n-max',"$DraftDepth")
+        $options+=@('--spec-type','draft-dspark','-md',(Get-Item -LiteralPath $Draft).FullName)
+        if(!$AutoDraft){$options+=@('-devd','ROCm0')}
+        $options+=@('-ngld','99','--spec-draft-n-max',"$DraftDepth")
         if($GateDraft){$options+=@('--spec-draft-p-min','0.5')}
     }
     if($Preview){return $options}
     if($Check){Write-Host "$Role command checked";return}
     $prior=$env:STRIX_STAGE_WEIGHTS
+    $priorPipeline=$env:STRIX_RPC_PIPELINE
     try {
+        $env:STRIX_RPC_PIPELINE=if($Pipeline){'1'}else{'0'}
         $env:STRIX_STAGE_WEIGHTS=if($StageWeights){'1'}else{'0'}
         & $exe @options
         if($LASTEXITCODE){throw "Server exited with $LASTEXITCODE"}
     } finally {
+        $env:STRIX_RPC_PIPELINE=$priorPipeline
         $env:STRIX_STAGE_WEIGHTS=$prior
     }
 }

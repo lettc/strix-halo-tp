@@ -1,0 +1,109 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..5481322 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <future>
+ #include <regex>
+@@ -1863,7 +1864,28 @@ bool llama_model_loader::load_all_data(
+ 
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+-    ggml_backend_buffer_ptr read_buf;
++    // The b12973 RPC dispatcher serializes network messages. Let independent
++    // weight tensors compute their original cache keys concurrently, while
++    // only this thread touches the file position. Each slot owns its bytes
++    // until the synchronous RPC setter has returned, including cache misses.
++    struct rpc_slot {
++        ggml_backend_buffer_ptr storage;
++        std::future<void> done; // destroyed first, joins even on cancellation
++    };
++    std::array<rpc_slot, 5> slots;
++    size_t submitted = 0;
++    const char * pipeline = std::getenv("STRIX_RPC_PIPELINE");
++    bool overlap = pipeline && std::strcmp(pipeline, "1") == 0 &&
++                   use_direct_io && !check_tensors && !upload_backend;
++    auto drain = [&] {
++        for (auto & slot : slots) {
++            if (slot.done.valid()) {
++                slot.done.get();
++            }
++            slot.storage.reset();
++        }
++    };
++    ggml_backend_buffer_ptr serial_buf;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+@@ -1990,12 +2012,27 @@ bool llama_model_loader::load_all_data(
+                     const size_t read_size      = (pad + n_size + align - 1) & ~(align - 1);
+                     const size_t buf_size       = read_size + align - 1;
+ 
+-                    // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
++                    const bool use_slot = overlap && align > 1 && cur->buffer && !cur->view_src &&
++                            n_size >= 32 * MiB && buf_size <= 1536 * MiB &&
++                            ggml_is_contiguous(cur) &&
++                            std::strncmp(ggml_backend_buffer_name(cur->buffer), "RPC", 3) == 0;
++                    auto & slot = slots[submitted % slots.size()];
++                    if (use_slot && slot.done.valid()) {
++                        slot.done.get();
++                    }
++                    auto & read_buf = use_slot ? slot.storage : serial_buf;
++                    // Tensors come biggest-first. Shrink oversized buffers.
+                     const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+                     if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+                         // free the old buffer first, so only one is alive
+                         read_buf.reset();
+                         read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
++                        if (!read_buf && overlap) {
++                            drain();
++                            overlap = false;
++                            LLAMA_LOG_WARN("Strix RPC pipeline: falling back to serial allocation\n");
++                            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
++                        }
+                         if (!read_buf) {
+                             throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                         }
+@@ -2005,7 +2042,24 @@ bool llama_model_loader::load_all_data(
+                     file->read_raw_unsafe(read_dst, read_size);
+ 
+                     const uint8_t * data = read_dst + pad;
+-                    ggml_backend_tensor_set(cur, data, 0, n_size);
++                    if (use_slot && overlap) {
++                        try {
++                            slot.done = std::async(std::launch::async, [cur, data, n_size] {
++                                ggml_backend_tensor_set(cur, data, 0, n_size);
++                            });
++                            ++submitted;
++                        } catch (const std::system_error &) {
++                            overlap = false;
++                            ggml_backend_tensor_set(cur, data, 0, n_size);
++                            drain();
++                            LLAMA_LOG_WARN("Strix RPC pipeline: falling back to serial submission\n");
++                        }
++                    } else {
++                        ggml_backend_tensor_set(cur, data, 0, n_size);
++                        if (use_slot) {
++                            read_buf.reset();
++                        }
++                    }
+                     if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
+                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                     }
+@@ -2016,6 +2070,11 @@ bool llama_model_loader::load_all_data(
+         size_done += n_size;
+     }
+ 
++    drain();
++    if (submitted) {
++        LLAMA_LOG_INFO("Strix RPC pipeline: %zu weights, %zu slots\n", submitted, slots.size());
++    }
++
+     // free temporary resources used for async uploads
+     for (auto * event : events) {
+         ggml_backend_event_synchronize(event);

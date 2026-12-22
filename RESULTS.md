@@ -2,6 +2,29 @@
 
 [Overview](README.md) · [Raw numeric summary](results.csv) · [Test prompts](Benchmark.ps1)
 
+## Coordinator pipeline
+
+The coordinator still reads the model files when the peer cache is warm. With b12973's synchronous weight setter, a single loader thread would read a tensor, compute its RPC cache key, wait for the peer response and only then read the next tensor. [This coordinator patch](rpc-pipeline.patch) keeps file reads on one thread and uses up to five buffers for independent RPC weight submissions. The existing dispatcher handles network messages. Neither the cache key computation nor the wire protocol changed.
+
+We used the same two Windows 395 machines, 20 Gbit/s USB4 at MTU 9000, 96 GiB graphics allocation per machine, 256K configured, DSpark depth 3 and 20/21 peer-first layers. The coordinator used direct I/O with lazy loading and the peer used the streaming cache reader. We restarted both server processes for each trial. No OS reboot. See the [per-request CSV](pipeline-runs.csv) and [build steps](GUIDE.md#coordinator-pipeline).
+
+The first trial let the stock coordinator place DSpark automatically. It reported 2,671 MiB of draft weights on the local GPU and 4,931 MiB on the peer. This changed cache coverage. Its 5.71 GB of startup traffic and 208.35 s to ready are not controlled comparisons with the subsequent launches. During the nine requests the coordinator sent about 460 MB, compared with about 320 MB when the draft stayed local. The earlier stock run with a local draft in [startup-runs.csv](startup-runs.csv) took 73.74 s for the nine requests versus 76.27 s with automatic placement. This single comparison on b12973 does not establish an optimal placement for other setups.
+
+| Trial | Coordinator | DSpark | Ready (s) | Startup TX (MB) | Nine requests (s) | Python tok/s | SQL tok/s |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | Stock | Automatic | 208.35 | 5714.83 | 76.27 | 27.33 | 26.36 |
+| 2 | Pipeline on | Local | 72.92 | 512.46 | 75.07 | 27.58 | 26.72 |
+| 3 | Pipeline off | Local | 187.33 | 512.46 | 73.71 | 28.56 | 27.54 |
+| 4 | Pipeline on | Local | 72.94 | 512.46 | 73.63 | 28.44 | 27.62 |
+
+Trials 2–4 used the **same rebuilt llama.dll**, toggling only `STRIX_RPC_PIPELINE` between launches. Mean enabled startup was 72.93 seconds, down 61% from the disabled trial. The peer streamed 122 large cached tensors totaling 71.16 GB in each of these trials. No new cache writes were observed. The gain came with additional transient host memory. Available physical memory sampled on the coordinator during the large RPC reads was about 18 GiB enabled and 24 GiB disabled. These are snapshots, not peak measurements.
+
+All four runs returned the same text for each corresponding request. The Python and SQLite answers matched the previously reviewed solutions and passed 100/100 and 8/8 fixtures. The nine-request totals sum prompt and generation time, excluding startup. Inference time varied slightly in both directions. The start timer covers coordinator process launch to a successful health poll, with the peer already listening. Polling granularity is about three seconds. Two enabled trials and one disabled trial support a setup-specific startup comparison. They do not establish run-to-run variability.
+
+### Scope and tradeoffs
+
+The pipeline applies only to eligible direct reads of contiguous, non-view RPC tensors of at least 32 MiB, with at most 1,536 MiB per aligned buffer. It skips mapped data, the native async upload path and tensor checking. Each worker retains its own data until the RPC setter returns. The loader waits for completion before reusing buffers and at the end of loading. The extra temporary memory is the cost of overlapping work. The Windows page file was system managed. We did not benchmark a cold peer cache, test cancellation under memory pressure, or send a full 256K prompt.
+
 ## Faster cached starts
 
 We kept the DeepSeek checkpoint, 20/21 peer-first placement, 256K context and USB4 link unchanged. The peer's RPC disk cache already contained the weights for this placement. Each row started a new coordinator and peer process, with no reboot. The operating system's file cache may differ. The times exclude starting the peer. Readiness is polled every few seconds, so small differences are noise.

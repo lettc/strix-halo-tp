@@ -14,19 +14,21 @@ $first = Read-Host 'Qwen4 first GGUF'
 .\Start-USB4.ps1 -Role Single -Bin $bin -Model $first
 ```
 
-**DeepSeek on two machines.** For the new startup measurements use the [streaming peer](#optional-peer-cache-reader) and stock b12973 on the coordinator. The peer handles the first group of layers. The final layers and the separate DSpark draft share the coordinator GPU.
+**DeepSeek on two machines.** Start the [streaming peer](#optional-peer-cache-reader) first. For the fastest cached startup tested here, use the [coordinator pipeline](#coordinator-pipeline). The peer handles the first group of layers. The final layers and the separate DSpark draft share the coordinator GPU.
 
 ```powershell
 $bin = Read-Host 'Coordinator b12973 directory'
 $peerIP = Read-Host 'Peer USB4 IPv4'
 $first = Read-Host 'DeepSeek first GGUF'
 $draftFile = Read-Host 'DSpark Q8_0 GGUF'
-.\Start-USB4.ps1 -Role Coordinator -Mode Layer -Bin $bin -Other $peerIP -Model $first -Draft $draftFile -DraftDepth 3 -Placement PeerFirst -DirectIO
+.\Start-USB4.ps1 -Role Coordinator -Mode Layer -Bin $bin -Other $peerIP -Model $first -Draft $draftFile -DraftDepth 3 -Placement PeerFirst -DirectIO -Pipeline
 ```
+
+Omit `-Pipeline` on a stock coordinator or to run the same patched DLL with the pipeline disabled. To reproduce the draft placement test, use the stock coordinator, keep `-DirectIO`, omit `-Pipeline` and add `-AutoDraft`. This lets llama.cpp place DSpark by omitting `-devd ROCm0`. Check both model buffer sizes in the server log. Moving draft weights can cause a cache miss on the first launch.
 
 `-DirectIO` selects `-lm dio -lzm on`. Check for `init_direct_io` on each GGUF, `load_mode = dio`, lazy loading of the large embedding tensor and the intended context size. Windows may fall back to buffered reads on unsupported storage. To reproduce the earlier staged run use a separate [Layer build](#optional-coordinator-builds) and replace `-DirectIO` with `-StageWeights`. Never enable both. Use the [stock peer](#peer) for the original control or the streaming peer to isolate the reader change.
 
-To compare draft settings, restart both processes for each row. Use the same `-DirectIO` command above, replacing only the draft arguments.
+To reproduce the earlier draft depth tests, use the stock coordinator with `-DirectIO` and omit `-Pipeline`. Restart both processes for each row. Change only the draft arguments.
 
 | Test | Coordinator draft arguments |
 |---|---|
@@ -80,6 +82,22 @@ Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred |
 ```
 
 Confirm a `ROCm0` GPU, one active USB4 P2P adapter and distinct link-local IPv4 addresses on the cable. If these checks fail, resolve the adapter or ROCm setup first. Recheck addresses if you change cables. Both machines should already have an operational network stack.
+
+## Coordinator pipeline
+
+Prepare a separate copy of the complete b12973 coordinator installation. Build the coordinator library in PowerShell from this repository.
+
+```powershell
+pwsh -NoProfile -File .\Build-Q4TP.ps1 -Variant Pipeline
+```
+
+Copy only the printed **llama.dll** into the test directory beside `llama-server.exe`. Keep all the other b12973 libraries in that directory unchanged. Use this directory as `$bin` in the DeepSeek command above. The [source patch](rpc-pipeline.patch) applies to the coordinator alone. The peer uses its own independent `ggml-rpc.dll` cache reader. Test the copy with `llama-server.exe --list-devices` before loading weights.
+
+`-Pipeline` sets `STRIX_RPC_PIPELINE=1` for the coordinator process. Confirm `Strix RPC pipeline: 122 weights, 5 slots` in the log for this model and placement. The count can vary with the weights. A stock DLL ignores the environment variable. A direct read fallback or disabled pipeline can also prevent this line from appearing.
+
+The five slots can reserve up to 7.5 GiB in temporary host buffers in addition to any serial staging buffer. Check available memory and Windows commit headroom. If this is tight, omit `-Pipeline` or use the original directory. The loader can drain slots and retry serially on a null buffer allocation or worker creation error. This does not protect against every kind of allocation failure. Use a trusted dedicated link and close other GPU workloads.
+
+For a paired comparison use the same rebuilt DLL throughout. First populate the peer cache for this split. Relaunch both processes for each trial, alternating `-Pipeline` on, off, on. Run `.\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers` once per trial and compare all answers. Do not sum the repeated launch times in the CSV.
 
 ## Optional coordinator builds
 

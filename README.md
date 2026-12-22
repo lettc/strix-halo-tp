@@ -4,7 +4,7 @@
 
 [中文说明](README.zh-CN.md) · [Reproduction guide](GUIDE.md) · [Measurements](RESULTS.md) · [CSV](results.csv) · [Patch](q4-tp-overlap.patch)
 
-**DeepSeek cached start on Windows** — Time to ready fell from **7 min 43 s to 3 min 7 s** with the same two machines, 256K context and populated RPC cache. Use the stock coordinator with direct I/O and the [optional streaming reader](GUIDE.md#optional-peer-cache-reader) on the peer. [Startup measurements](RESULTS.md#faster-cached-starts) · [Draft settings](RESULTS.md#draft-settings) · [Request data](startup-runs.csv)
+**DeepSeek cached start on Windows** — The [coordinator pipeline](GUIDE.md#coordinator-pipeline) cut time to ready from **187 s to 73 s** with the same rebuilt DLL, 256K context and a populated RPC disk cache. The two enabled trials took 72.92 and 72.94 seconds. This change targets startup. After loading, generation rates were similar. [Matched comparison](RESULTS.md#coordinator-pipeline) · [Per-request CSV](pipeline-runs.csv) · [Earlier loader tests](RESULTS.md#faster-cached-starts)
 
 **DSpark on vs off** — With depth 3 the same Python and SQL answers took **14.40 s combined**, down from 27.02 s with the drafter disabled. Both passed all fixtures. The nine-request mix took 73.74 s vs 103.30 s, with some variation in prose length.
 
@@ -48,7 +48,7 @@ Same Chinese quote prompt, same quantization within each model, 256K configured.
 
 ## What to run
 
-Use the [Windows guide](GUIDE.md) with **llama.cpp b12973**. Single-machine inference needs only the stock package. For the streaming reader build `-Variant PeerStream` and use `-StreamCache` on the peer with `-DirectIO` on the coordinator. The earlier staged loader uses `-Variant Layer` and `-StageWeights` on the coordinator. The scripts do not install drivers, change firmware or download models.
+Use the [Windows guide](GUIDE.md) with **llama.cpp b12973**. Single-machine inference needs only the stock package. Build `-Variant PeerStream` for the peer and use `-StreamCache`. For the coordinator build `-Variant Pipeline` and use `-DirectIO -Pipeline`. The five temporary buffers can occupy up to 7.5 GiB on the coordinator. Omit `-Pipeline` for serial loading. The scripts do not install drivers, change firmware or download models.
 
 > [!WARNING]
 > Upstream [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/blob/b12973/tools/rpc/README.md) is experimental and insecure. Use two trusted, isolated test systems on a dedicated link. Never expose RPC to the internet, shared LANs or sensitive workloads.

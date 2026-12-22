@@ -45,6 +45,18 @@ try {
     $csv=Import-Csv .\results.csv
     if($csv.Count -lt 14){throw 'csv'}
     if(@(Import-Csv .\layer-runs.csv).Count -ne 24){throw 'layer sweep CSV'}
+    $trials=Import-Csv .\pipeline-runs.csv
+    if($trials.Count -ne 36){throw 'pipeline CSV'}
+    foreach($id in 1..4){
+        $measurements=@($trials | Where-Object trial -eq $id)
+        if(($measurements.workload -join ',') -ne 'math,python,sql,math,quote,checklist,guide,quote,math'){throw 'pipeline sequence'}
+        if(($measurements.output_tokens -join ',') -ne '2,168,121,2,26,161,658,26,2'){throw 'pipeline lengths'}
+        foreach($item in $measurements){
+            if($item.finish -ne 'stop' -or [long]$item.load_tx_bytes -gt [long]$item.run_tx_bytes){throw 'incomplete pipeline trial'}
+            $seconds=([double]$item.prompt_ms+[double]$item.decode_ms)/1000
+            if([math]::Abs($seconds-[double]$item.request_seconds) -gt 0.00051){throw 'pipeline timing'}
+        }
+    }
     if(@(Import-Csv .\coding\results.csv).Count -ne 4){throw 'coding CSV'}
     $startup=Import-Csv .\startup-runs.csv
     if($startup.Count -ne 42){throw 'startup CSV'}
@@ -72,6 +84,12 @@ try {
         $peer=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -StageWeights) -join ' '
         $direct=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DraftDepth 5 -DirectIO) -join ' '
         if(!$direct.Contains('-lm dio -lzm on') -or !$direct.Contains('--spec-draft-n-max 5')){throw 'direct'}
+        $pipe=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -Pipeline) -join ' '
+        $auto=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -AutoDraft) -join ' '
+        if(!$pipe.Contains('-devd ROCm0') -or !$pipe.Contains('-lm dio -lzm on')){throw 'pipeline'}
+        if($auto.Contains('-devd') -or !$auto.Contains('--spec-type draft-dspark')){throw 'draft placement'}
+        try{& .\Start-USB4.ps1 @argsForTest -Pipeline;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -DirectIO*'){throw}}
+        try{& .\Start-USB4.ps1 @argsForTest -AutoDraft;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*AutoDraft requires*'){throw}}
         $gated=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DraftDepth 5 -DirectIO -GateDraft) -join ' '
         if(!$gated.Contains('--spec-draft-p-min 0.5') -or $direct.Contains('--spec-draft-p-min')){throw 'confidence threshold'}
         try{& .\Start-USB4.ps1 @argsForTest -GateDraft;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*DraftDepth 5*'){throw}}

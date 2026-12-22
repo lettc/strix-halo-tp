@@ -8,15 +8,17 @@
 
 ## 新版双机启动
 
-DeepSeek 在副机缓存命中时，主机启动到服务就绪从 **7 分 43 秒降到 3 分 7 秒**。同为草稿深度 3，六次办公回答与之前逐字一致。模型首次加载、换分层位置和重启电脑后都可能更慢。
+副机缓存命中时，同一份主机 DLL 关闭并行需要 **187.33 秒**，开启后两次分别为 **72.92 秒和 72.94 秒**，等待时间缩短约 61%。计时从主机进程启动到健康检查通过，副机 RPC 服务已就绪。首次加载、换分层位置或重启电脑后可能更慢。生成速度变化很小。
 
 | 主机读取方式 | 副机缓存 | 启动到就绪 | 主机发出 |
 |---|---|---:|---:|
 | 原来的分块加载 | 原版 | 462.62 秒 | 512.47 MB |
 | 原来的分块加载 | 并行分块读取 | 387.47 秒 | 512.49 MB |
-| 原版直接读盘 | 并行分块读取 | **187.19 秒** | 512.46 MB |
+| 原版直接读盘 | 并行分块读取 | 187.19 秒 | 512.46 MB |
+| 新版直接读盘，关闭并行 | 并行分块读取 | 187.33 秒 | 512.46 MB |
+| 新版直接读盘，开启并行 | 并行分块读取 | **约 73 秒** | 512.46 MB |
 
-副机在独立副本使用 `-Variant PeerStream` 构建的 `ggml-rpc.dll`，启动加 `-StreamCache`。主机用原版 b12973，加 `-DirectIO` 并保留大表按需映射。两端都保留原有缓存键。[启动细节](RESULTS.md#faster-cached-starts) · [逐题记录](startup-runs.csv)
+副机使用 `-Variant PeerStream` 构建的 `ggml-rpc.dll`，启动加 `-StreamCache`。主机使用 `-Variant Pipeline` 构建的 `llama.dll`，启动加 `-DirectIO -Pipeline`。主机从文件顺序读取权重，最多让五个工作线程同时计算不同权重的原有缓存键。副机已有的缓存可以继续使用。只在主机有充足内存时使用，五个临时缓冲区合计最多占 7.5 GiB。去掉 `-Pipeline` 就能用同一份 DLL 恢复串行加载。[并行实验](RESULTS.md#coordinator-pipeline) · [逐题记录](pipeline-runs.csv) · [早期测试](RESULTS.md#faster-cached-starts)
 
 ## DSpark 到底快多少
 
@@ -71,10 +73,10 @@ DeepSeek 在副机缓存命中时，主机启动到服务就绪从 **7 分 43 �
 ## 复现方法
 
 1. 两端准备同一版本的 [b12973 Windows ROCm 包](https://github.com/ggml-org/llama.cpp/releases/tag/b12973)，先确认能识别 8060S。主机保留原版，另复制一份用于测试。
-2. 在 PowerShell 7.2 或更高版本运行 `./Build-Q4TP.ps1 -Variant PeerStream` 构建[副机读取补丁](peer-stream.patch)，只替换副机测试副本中的 `ggml-rpc.dll`。早期分层和 TP 实验分别选 `-Variant Layer` 和 `-Variant Tensor`，只替换主机测试副本中的 `ggml-base.dll` 并搭配原版副机。
+2. 在 PowerShell 7.2 或更高版本运行 `./Build-Q4TP.ps1 -Variant PeerStream` 构建[副机读取补丁](peer-stream.patch)，只替换副机测试副本中的 `ggml-rpc.dll`。再运行 `./Build-Q4TP.ps1 -Variant Pipeline` 构建[主机并行加载补丁](rpc-pipeline.patch)，只替换主机测试副本中的 `llama.dll`。原始安装目录保持不变。
 3. 根据[双机部署步骤](GUIDE.md)确认 USB4 地址和防火墙范围，先启动副机，再启动主机。另开一个 PowerShell 运行 `./Benchmark.ps1 -ModelAlias tp-test -PrintAnswers`。加 `-Soak` 可连续测试六次。
 4. 测代码请用新启动的服务，执行 `./Benchmark.ps1 -ModelAlias tp-test -Coding -PrintAnswers`。这会先预热，再独立请求 Python 和 SQL。脚本不会执行模型生成的代码。人工审查后，在隔离环境中依照[验收步骤](GUIDE.md#coding-checks)测试。
-5. 新的分层测试使用 `-lm dio -lzm on`，旧分层配置使用 `-lm mmap -lzm auto`。TP 对照使用 `-lm none -lzm on`。Qwen4 的 TP 乱码在原版上通过调整加载方式就已解决。
+5. 复现本轮九题时在同一次启动后使用 `./Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers`。每个配置都重新启动两端进程。主机日志中应出现 `Strix RPC pipeline: 122 weights, 5 slots`，其他模型的权重数可能不同。
 
 **注意安全**　上游 RPC 缺少适合公开网络的安全保护。只在可信、隔离的专用直连上试验。副机脚本会临时添加仅允许对端的入站规则，异常中断后请检查规则是否已清理。
 
