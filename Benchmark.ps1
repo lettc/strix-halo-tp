@@ -1,0 +1,53 @@
+#Requires -Version 7.2
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$ModelAlias,
+    [ValidateRange(1,65535)][int]$Port=18085,
+    [switch]$Soak,
+    [switch]$PrintAnswers
+)
+$ErrorActionPreference = 'Stop'
+$cases = @(
+    @{key='math'; prompt='仅输出数字。37加58等于多少？'}
+    @{key='quote'; prompt='笔记本6800元每台，买3台，配送费合计150元，预算21000元。只用中文列式回答总价与余额。'}
+    @{key='checklist'; prompt='列出5项笔记本电脑到货验收操作，涵盖屏幕、内存、硬盘、电池、接口。每项一句。'}
+)
+if($Soak){
+    $cases += @{key='guide'; prompt='为公司采购人员写一份约650字的笔记本电脑选型指南，分6节，讲清预算、性能、屏幕、接口、续航与售后。'}
+    $cases += $cases[1],$cases[0]
+}
+$limit = if($Soak){1050}else{256}
+$errorsFound = 0
+foreach($item in $cases){
+    $req=@{
+        model=$ModelAlias
+        messages=@(@{role='user';content=$item.prompt})
+        temperature=0
+        max_tokens=$limit
+        stream=$false
+    } | ConvertTo-Json -Depth 6
+    $res=Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/v1/chat/completions" -NoProxy -MaximumRedirection 0 -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($req)) -TimeoutSec 600
+    $choice=$res.choices[0]
+    $answer=([string]$choice.message.content).Trim()
+    $t=$res.timings
+    if(!$t -or $null -eq $t.predicted_per_second){throw 'Missing llama.cpp timings'}
+    if($PrintAnswers){Write-Host $answer}
+    $digits=$answer -replace '[,，]',''
+    $ok = $answer.Length -gt 0 -and $choice.finish_reason -eq 'stop'
+    switch($item.key){
+        'math' {$ok=$ok -and $answer -eq '95'}
+        'quote' {$ok=$ok -and $digits -match '(?<!\d)20550(?!\d)' -and $digits -match '(?<!\d)450(?!\d)'}
+        'checklist' {foreach($word in '屏幕','内存','硬盘','电池','接口'){$ok=$ok -and $answer.Contains($word)}}
+    }
+    if(!$ok){$errorsFound++}
+    [pscustomobject]@{
+        workload=$item.key
+        basic_check=$ok
+        finish=$choice.finish_reason
+        generated=$t.predicted_n
+        decode_tok_s=$t.predicted_per_second
+        prompt_ms=$t.prompt_ms
+        decode_ms=$t.predicted_ms
+    }
+}
+if($errorsFound){throw "$errorsFound basic checks failed. Inspect the answers before using timings."}

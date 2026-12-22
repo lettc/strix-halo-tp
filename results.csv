@@ -1,0 +1,13 @@
+model,mode,patch,dspark,workload,output_tokens,decode_tok_s,request_seconds,ready_seconds,load_tx_bytes,run_tx_bytes
+Qwen4-35B-A3B,TP2,stock,no,quote,43,3.889727,11.934,145.038,12315166694,26823959557
+Qwen4-35B-A3B,TP2,stock,no,checklist,162,3.891807,42.475,145.038,12315166694,26823959557
+Qwen4-35B-A3B,TP2,cache-only,no,quote,43,11.276724,4.990,145.553,12251760814,13953638576
+Qwen4-35B-A3B,TP2,cache-only,no,checklist,162,11.695177,14.898,145.553,12251760814,13953638576
+Qwen4-35B-A3B,TP2,cache+overlap,no,quote,43,18.121914,3.545,145.076,12251759589,13952706661
+Qwen4-35B-A3B,TP2,cache+overlap,no,checklist,162,20.021178,9.147,145.076,12251759589,13952706661
+Qwen4-35B-A3B,TP2,cache+overlap,no,guide_soak,794,19.000054,42.954,148.087,12251751202,16509970295
+DeepSeek-V4.1-Flash-1214,TP2,cache+overlap,no,quote,26,10.331902,4.098,717.068,81620599188,83604256654
+DeepSeek-V4.1-Flash-1214,TP2,cache+overlap,no,checklist,166,11.847765,15.332,717.068,81620599188,83604256654
+DeepSeek-V4.1-Flash-1214,TP2,cache+overlap,yes,quote,26,16.277939,3.173,711.009,81628054324,83861541213
+DeepSeek-V4.1-Flash-1214,TP2,cache+overlap,yes,checklist,152,16.096046,10.763,711.009,81628054324,83861541213
+DeepSeek-V4.1-Flash-1214,layer,stock,yes,quote,26,15.712726,2.854,554.705,,1298650334

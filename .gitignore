@@ -1,0 +1,11 @@
+/build/
+/local/
+*.dll
+*.exe
+*.gguf
+*.log
+*.zip
+*.tar.gz
+*.env
+.vscode/
+__pycache__/
