@@ -6,6 +6,12 @@
 
 **推荐单机跑 Qwen4，双机分层跑 DeepSeek。** 我们让副机先算前半段，主机负责后半段和 DSpark 草稿模型。DeepSeek 同一道报价题的生成速度从 15.68 提到 20.50 token/s，算上输入处理，首次回答用时从 3.83 降至 3.76 秒。详见[分层测试](RESULTS.md#deepseek-layer-sweep)、[逐题数据](layer-runs.csv)和[代码测试](RESULTS.md#coding)。
 
+## 代码编辑实测
+
+双机分层启动命令沿用下方配置。主机先匹配上下文里连续 5 个 token，命中后最多复用接下来的 3 个 token 作为候选，未命中交给 DSpark。候选由主模型验证。保留 6 个路由专家。
+
+在[变量改名题](coding/rename.txt)上，生成速度从 **29.04 提到 31.20 token/s**，包含输入处理的用时从 7.90 秒降到 7.48 秒。十次请求的回答逐题一致，总耗时从 79.90 秒降到 79.40 秒，缩短约 **0.6%**。每种配置只跑一轮，不能据此认定所有任务都会提速。[逐题数据](coding/lookup.csv) · [测试条件](RESULTS.md#prompt-lookup)
+
 ## 新版双机启动
 
 副机缓存命中时，同一份主机 DLL 关闭并行需要 **187.33 秒**，开启后两次分别为 **72.92 秒和 72.94 秒**，等待时间缩短约 61%。计时从主机进程启动到健康检查通过，副机 RPC 服务已就绪。首次加载、换分层位置或重启电脑后可能更慢。生成速度变化很小。
@@ -76,7 +82,7 @@
 2. 在 PowerShell 7.2 或更高版本运行 `./Build-Q4TP.ps1 -Variant PeerStream` 构建[副机读取补丁](peer-stream.patch)，只替换副机测试副本中的 `ggml-rpc.dll`。再运行 `./Build-Q4TP.ps1 -Variant Pipeline` 构建[主机并行加载补丁](rpc-pipeline.patch)，只替换主机测试副本中的 `llama.dll`。原始安装目录保持不变。
 3. 根据[双机部署步骤](GUIDE.md)确认 USB4 地址和防火墙范围，先启动副机，再启动主机。另开一个 PowerShell 运行 `./Benchmark.ps1 -ModelAlias tp-test -PrintAnswers`。加 `-Soak` 可连续测试六次。
 4. 测代码请用新启动的服务，执行 `./Benchmark.ps1 -ModelAlias tp-test -Coding -PrintAnswers`。这会先预热，再独立请求 Python 和 SQL。脚本不会执行模型生成的代码。人工审查后，在隔离环境中依照[验收步骤](GUIDE.md#coding-checks)测试。
-5. 复现本轮九题时在同一次启动后使用 `./Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers`。每个配置都重新启动两端进程。主机日志中应出现 `Strix RPC pipeline: 122 weights, 5 slots`，其他模型的权重数可能不同。
+5. 在主机使用 `./Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers` 连跑十题。最后一题自动检查变量是否改名、其他代码是否保持原样。早期九题使用[上一个版本](https://github.com/lettc/strix-halo-tp/tree/2aac7b6)。
 
 **注意安全**　上游 RPC 缺少适合公开网络的安全保护。只在可信、隔离的专用直连上试验。副机脚本会临时添加仅允许对端的入站规则，异常中断后请检查规则是否已清理。
 

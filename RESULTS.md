@@ -2,6 +2,17 @@
 
 [Overview](README.md) · [Raw numeric summary](results.csv) · [Test prompts](Benchmark.ps1)
 
+## Prompt lookup
+
+We borrowed the idea of trying a context match before the draft model from [Gufo's decode description](https://github.com/gufo-org/gufo/blob/main/docs/internal/models/deepseek-v4.1-flash/ROCM.md#decode). We used llama.cpp b12973's built-in `ngram-map-k,draft-dspark` with a five-token key and at most three proposed tokens per match. DSpark stays on the coordinator at depth 3. Both trials used the same pipeline DLL, streaming peer, 20/21 split, original six routed experts, 256K configured, temperature zero and one 20 Gbit/s USB4 link.
+
+| Trial | Rename tokens | Rename tok/s | Rename time | Ten requests | Ready |
+|---|---:|---:|---:|---:|---:|
+| DSpark | 168 | 29.04 | 7.90 s | 79.90 s | 73.21 s |
+| Short lookup + DSpark | 168 | 31.20 | 7.48 s | 79.40 s | 72.87 s |
+
+The original nine prompts were followed by a [fixed code edit](coding/rename.txt). Each request had a fresh chat history. Both servers restarted between trials. All ten trimmed responses matched across runs, including the exact edited function. The reviewed Python and SQL answers passed 100 and 8 fixtures respectively. Request time sums prompt and generation milliseconds from the server, excluding startup. The edit accounted for about 0.42 s of the 0.50 s saved. With only one run per setup the aggregate difference may be noise. [Raw timings](coding/lookup.csv)
+
 ## Coordinator pipeline
 
 The coordinator still reads the model files when the peer cache is warm. With b12973's synchronous weight setter, a single loader thread would read a tensor, compute its RPC cache key, wait for the peer response and only then read the next tensor. [This coordinator patch](rpc-pipeline.patch) keeps file reads on one thread and uses up to five buffers for independent RPC weight submissions. The existing dispatcher handles network messages. Neither the cache key computation nor the wire protocol changed.

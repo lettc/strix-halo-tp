@@ -39,7 +39,9 @@ To reproduce the earlier draft depth tests, use the stock coordinator with `-Dir
 
 The [DSpark Q8_0 file](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark/README.md) is the optional drafter extracted from this checkpoint. Our b12973 experiments set `-devd ROCm0` on this particular peer-first split, which places the output on the coordinator. The model packager recommends automatic device selection in general. Avoid assuming this placement works on other splits or versions. `-GateDraft` passes `--spec-draft-p-min 0.5` to the confidence head on the tested draft. Verify the startup log and acceptance counts.
 
-In a second shell use `.\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers` once per launch. This sends three coding-suite requests followed by the six-request office sequence. Each HTTP request has a fresh chat history. The server can still reuse prompt cache. See [coding checks](#coding-checks) for manual verification.
+In a second shell use `.\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers` once per launch. This sends three coding-suite requests, six office requests and one [Python rename](coding/rename.txt). The last check compares the trimmed response with the expected edit after normalizing line endings. Each HTTP request has a fresh chat history. The server can still reuse prompt cache. See [coding checks](#coding-checks) for manual verification.
+
+The recommended pipeline with peer-first layers and a local depth-3 draft now runs `ngram-map-k,draft-dspark`. Look for both implementations in the startup log and check for a key length of 5 and a value length of 3. No additional model or library is required. Use [the previous revision](https://github.com/lettc/strix-halo-tp/tree/2aac7b6) for the original nine-request runs. To reproduce the ten-request baseline, use that revision's launcher with the current benchmark and the same pipeline DLL.
 
 For either preset, run `.\Benchmark.ps1 -ModelAlias tp-test -Soak -PrintAnswers` in another shell after the server reports ready. Stop the server before switching configurations. The HTTP endpoint is local to that machine. Add `-Preview` to the Single or Coordinator command to print the arguments without touching the network or starting a process.
 
@@ -97,7 +99,7 @@ Copy only the printed **llama.dll** into the test directory beside `llama-server
 
 The five slots can reserve up to 7.5 GiB in temporary host buffers in addition to any serial staging buffer. Check available memory and Windows commit headroom. If this is tight, omit `-Pipeline` or use the original directory. The loader can drain slots and retry serially on a null buffer allocation or worker creation error. This does not protect against every kind of allocation failure. Use a trusted dedicated link and close other GPU workloads.
 
-For a paired comparison use the same rebuilt DLL throughout. First populate the peer cache for this split. Relaunch both processes for each trial, alternating `-Pipeline` on, off, on. Run `.\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers` once per trial and compare all answers. Do not sum the repeated launch times in the CSV.
+For the historical paired comparison use the previous revision's scripts with the same rebuilt DLL throughout. First populate the peer cache for this split. Relaunch both processes for each trial, alternating `-Pipeline` on, off, on. Run `.\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -PrintAnswers` once per trial and compare all answers. Do not sum the repeated launch times in the CSV.
 
 ## Optional coordinator builds
 

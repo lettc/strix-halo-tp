@@ -20,7 +20,12 @@ if($Soak){
 $limit = if($Soak){1050}else{256}
 if($Coding){
     $codingCases=@($cases[0])+@(Get-Content "$PSScriptRoot/coding/prompts.json" -Raw -Encoding utf8|ConvertFrom-Json)
-    if($Soak){$cases=$codingCases+$cases}else{$cases=$codingCases}
+    if($Soak){
+        $cases=$codingCases+$cases
+        $edit=(Get-Content "$PSScriptRoot/coding/rename.txt" -Raw -Encoding utf8).Replace("`r",'').TrimEnd()
+        $expected=($edit -split "`n`n",2)[1].Replace('best','winners')
+        $cases+=@{key='rename';prompt=$edit}
+    }else{$cases=$codingCases}
 }
 $errorsFound = 0
 $index = 0
@@ -43,6 +48,7 @@ foreach($item in $cases){
     $digits=$answer -replace '[,，]',''
     $ok = $answer.Length -gt 0 -and $choice.finish_reason -eq 'stop'
     switch($item.key){
+        'rename' {$ok=$ok -and $answer.Replace("`r",'').Equals($expected,[StringComparison]::Ordinal)}
         'math' {$ok=$ok -and $answer -eq '95'}
         'quote' {$ok=$ok -and $digits -match '(?<!\d)20550(?!\d)' -and $digits -match '(?<!\d)450(?!\d)'}
         'checklist' {foreach($word in '屏幕','内存','硬盘','电池','接口'){$ok=$ok -and $answer.Contains($word)}}
@@ -61,6 +67,7 @@ foreach($item in $cases){
     if($Coding){
         # Surface wrappers or explanations without executing generated text.
         $result['plain_format']=switch($item.key){
+            'rename' {$ok}
             'python' {$answer -cmatch '^def\s+select_quotes\s*\(' -and $answer -notmatch '\x60{3}'}
             'sql' {$answer -match '^(?:SELECT|WITH)\b[^;]*;?\s*$' -and $answer -notmatch '\x60{3}'}
             default {$null}

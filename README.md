@@ -12,6 +12,10 @@
 
 On the Python task, single Qwen4 took 4.01 s and dual DeepSeek 8.61 s. Both passed all 100 inputs. On SQL, DeepSeek returned one correct statement in 6.63 s. Qwen4 took 10.75 s and corrected its own failed first query in the same reply. [See the fixture scores](coding/results.csv).
 
+## Code editing
+
+The DeepSeek pipeline preset now tries short prompt matches before DSpark. A [Python rename](coding/rename.txt) went from **29.04 to 31.20 tokens/s**, taking 7.48 s versus 7.90 s including input processing. Across ten requests the total time fell by just 0.6%. All ten answers matched between the two runs. [Measurements and limitations](RESULTS.md#prompt-lookup) · [Per-request data](coding/lookup.csv)
+
 ## Original TP experiment
 
 On a fixed 162-token Qwen4 laptop-inspection answer, the TP patch took dual-machine TP from **3.89 to 20.02 tokens/s**. Both runs used the same working weight-loading settings. The **5.14×** ratio compares two TP runs. Single-machine Qwen4 was still faster in our quote test.

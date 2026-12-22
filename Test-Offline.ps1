@@ -19,6 +19,10 @@ try {
             '^笔记本' {'20550 450'}
             '^列出' {'屏幕 内存 硬盘 电池 接口'}
             '^为公司' {'指南'}
+            '^下面是给采购部门' {
+                $source=($x.messages[0].content -split "`n`n",2)[1]
+                if($state.unchanged){$source}else{$source.Replace('best','winners')}
+            }
             '^只输出可' {if($x.max_tokens -ne 768){throw 'coding limit'};'def select_quotes(rows, qty, budget): return []'}
             '^只输出一条' {if($state.wrapped){'explanation SELECT 1;'}else{'SELECT 1;'}}
             default {throw 'unexpected prompt'}
@@ -33,15 +37,24 @@ try {
     if($c.Count -ne 3 -or !$c[1].plain_format -or !$c[2].plain_format){throw 'code format'}
     $state.limits=[Collections.Generic.List[int]]::new()
     $combined=@(& .\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak)
-    if(($combined.workload -join ',') -ne 'math,python,sql,math,quote,checklist,guide,quote,math'){throw 'combined sequence'}
-    if(($state.limits -join ',') -ne '768,768,768,1050,1050,1050,1050,1050,1050'){throw 'combined limits'}
+    if(($combined.workload -join ',') -ne 'math,python,sql,math,quote,checklist,guide,quote,math,rename'){throw 'combined sequence'}
+    if(($state.limits -join ',') -ne '768,768,768,1050,1050,1050,1050,1050,1050,1050'){throw 'combined limits'}
     $state.Remove('limits')
+    $state.unchanged=$true
+    try{$null=& .\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak;throw 'rename error accepted'}catch{if($_.Exception.Message -notlike '1 basic checks failed*'){throw}}
+    $state.Remove('unchanged')
+    $lookup=Import-Csv .\coding\lookup.csv
+    if($lookup.Count -ne 20){throw 'lookup measurement count'}
+    foreach($row in $lookup){
+        if($row.finish -ne 'stop' -or $row.identical_text -ne 'yes'){throw 'lookup result'}
+        if([math]::Abs(([double]$row.prompt_ms+[double]$row.decode_ms)/1000-[double]$row.request_seconds) -gt 0.00051){throw 'lookup timing'}
+    }
     $state.wrapped=$true
     $w=@(& .\Benchmark.ps1 -ModelAlias tp-test -Coding)
     if($w[2].plain_format){throw 'explanation accepted as SQL'}
     $state.bad=$true
     try{$null=& .\Benchmark.ps1 -ModelAlias tp-test;throw 'failed negative test'}catch{if($_.Exception.Message -notlike '*checks failed*'){throw}}
-    "syntax OK; smoke 3; soak 6; coding 3; combined 9; invalid outputs rejected"
+    "syntax OK; smoke 3; soak 6; coding 3; combined 10; invalid outputs rejected"
     $csv=Import-Csv .\results.csv
     if($csv.Count -lt 14){throw 'csv'}
     if(@(Import-Csv .\layer-runs.csv).Count -ne 24){throw 'layer sweep CSV'}
@@ -87,6 +100,8 @@ try {
         $pipe=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -Pipeline) -join ' '
         $auto=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -AutoDraft) -join ' '
         if(!$pipe.Contains('-devd ROCm0') -or !$pipe.Contains('-lm dio -lzm on')){throw 'pipeline'}
+        if(!$pipe.Contains('--spec-type ngram-map-k,draft-dspark --spec-ngram-map-k-size-n 5 --spec-ngram-map-k-size-m 3')){throw 'lookup arguments'}
+        if($direct.Contains('ngram') -or $auto.Contains('ngram')){throw 'unexpected lookup'}
         if($auto.Contains('-devd') -or !$auto.Contains('--spec-type draft-dspark')){throw 'draft placement'}
         try{& .\Start-USB4.ps1 @argsForTest -Pipeline;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -DirectIO*'){throw}}
         try{& .\Start-USB4.ps1 @argsForTest -AutoDraft;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*AutoDraft requires*'){throw}}

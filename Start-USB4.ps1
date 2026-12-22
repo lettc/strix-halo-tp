@@ -110,7 +110,13 @@ if($Role -eq 'Peer'){
         }
     }
     if($Draft){
-        $options+=@('--spec-type','draft-dspark','-md',(Get-Item -LiteralPath $Draft).FullName)
+        if($Pipeline -and $Placement -eq 'PeerFirst' -and $DraftDepth -eq 3 -and !$AutoDraft){
+            $options+=@('--spec-type','ngram-map-k,draft-dspark',
+                        '--spec-ngram-map-k-size-n','5','--spec-ngram-map-k-size-m','3')
+        }else{
+            $options+=@('--spec-type','draft-dspark')
+        }
+        $options+=@('-md',(Get-Item -LiteralPath $Draft).FullName)
         if(!$AutoDraft){$options+=@('-devd','ROCm0')}
         $options+=@('-ngld','99','--spec-draft-n-max',"$DraftDepth")
         if($GateDraft){$options+=@('--spec-draft-p-min','0.5')}

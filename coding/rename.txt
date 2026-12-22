@@ -1,0 +1,20 @@
+下面是给采购部门使用的 Python 函数。只把局部变量 best 改名为 winners，包含所有引用，保持其他代码、换行和空格不变。只输出完整函数，不要解释，不要 Markdown。
+
+def select_quotes(rows, qty, budget):
+    best = {}
+    for row in rows:
+        sku = row["sku"]
+        vendor = row["vendor"]
+        price = row["price"]
+        stock = row["stock"]
+        if stock < qty:
+            continue
+        total = price * qty
+        if total > budget:
+            continue
+        current = best.get(sku)
+        if current is None or total < current[1] or (total == current[1] and vendor < current[0]):
+            best[sku] = (vendor, total)
+    result = [(sku, vendor, total) for sku, (vendor, total) in best.items()]
+    result.sort(key=lambda item: (item[2], item[0]))
+    return result
