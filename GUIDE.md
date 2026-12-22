@@ -2,6 +2,50 @@
 
 [Overview](README.md) · [中文](README.zh-CN.md) · [Results](RESULTS.md)
 
+## Choose a preset
+
+Run `pwsh -NoProfile -File ./Test-Offline.ps1` to check argument generation, mock responses, data files and relative links without a model or any network setup.
+
+**Qwen4 on one machine.** Use the original Windows ROCm b12973 directory and the first UD-Q4_K_XL shard on that PC. No USB4, firewall changes, second PC or patched DLL are needed. Run in PowerShell 7.2+ from the repository.
+
+```powershell
+$bin = Read-Host 'Local b12973 directory'
+$first = Read-Host 'Qwen4 first GGUF'
+.\Start-USB4.ps1 -Role Single -Bin $bin -Model $first
+```
+
+**DeepSeek on two machines.** Start the stock [peer](#peer). To reproduce the faster layer run, prepare a [Layer build](#optional-coordinator-builds) in a separate coordinator directory. Select that copy below. The peer handles the first group of layers. The final layers and the separate DSpark draft share the coordinator GPU.
+
+```powershell
+$bin = Read-Host 'Coordinator b12973 directory'
+$peerIP = Read-Host 'Peer USB4 IPv4'
+$first = Read-Host 'DeepSeek first GGUF'
+$draftFile = Read-Host 'DSpark Q8_0 GGUF'
+.\Start-USB4.ps1 -Role Coordinator -Mode Layer -Bin $bin -Other $peerIP -Model $first -Draft $draftFile -DraftDepth 3 -Placement PeerFirst -StageWeights
+```
+
+For either preset, run `.\Benchmark.ps1 -ModelAlias tp-test -Soak -PrintAnswers` in another shell after the server reports ready. Stop the server before switching configurations. The HTTP endpoint is local to that machine. Add `-Preview` to the Single or Coordinator command to print the arguments without touching the network or starting a process.
+
+**Change since the first release** — Coordinator now defaults to Layer with `-Placement PeerFirst` (`RPC0,ROCm0`, split weights `20,21`). Select `-Placement HostFirst` for the previous layer preset (`ROCm0,RPC0`, `55,45`). For a stock control use the original coordinator directory and omit `-StageWeights`. The stock DLL ignores the staging variable. Check for `Strix staging` in the modified server log. Use `-Mode Tensor` explicitly for the original TP experiment.
+
+## Coding checks
+
+Use a fresh server with either preset. Run the [prompts](coding/prompts.json) in a second PowerShell.
+
+```powershell
+.\Benchmark.ps1 -ModelAlias tp-test -Coding -PrintAnswers
+```
+
+After a math warmup this sends two separate requests with a 768-token limit. For code, `basic_check` checks nonempty output and a normal stop. `plain_format` is a heuristic for obvious formatting problems. Neither verifies correctness. No generated code runs automatically.
+
+Read both replies. Record formatting failures and any competing answers separately. Save the exact reviewed Python function as `solution.py` and a single reviewed SQLite statement as `report.sql` under `local`. If there are multiple blocks, test each separately. Never run untrusted output. Use an isolated disposable environment with no credentials or network access. Python's `-I -S` flags do not sandbox code. With Python 3.10+ run
+
+```powershell
+python -I -S coding/verify.py --reviewed local/solution.py local/report.sql
+```
+
+The script executes the Python file and runs the query against in-memory SQLite fixtures. A mismatch produces a nonzero exit code. See [observed results](RESULTS.md#coding).
+
 ## Hardware and prerequisites
 
 - Two trusted, isolated Ryzen AI Max+ 395 machines with Radeon 8060S graphics, 128 GiB unified memory each. Both test hosts had 96 GiB reserved for graphics. The scripts leave the memory split alone.
@@ -22,12 +66,15 @@ Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred |
 
 Confirm a `ROCm0` GPU, one active USB4 P2P adapter and distinct link-local IPv4 addresses on the cable. If these checks fail, resolve the adapter or ROCm setup first. Recheck addresses if you change cables. Both machines should already have an operational network stack.
 
-## Coordinator build
+## Optional coordinator builds
 
 On the PC holding the GGUF, start PowerShell from this repository. The build creates a temporary directory, verifies the pinned upstream source archive, applies the patch and builds only `ggml-base.dll`. The original executable and its other libraries come from the b12973 release.
 
 ```powershell
-pwsh -NoProfile -File .\Build-Q4TP.ps1
+# Pick one per clean copy
+pwsh -NoProfile -File .\Build-Q4TP.ps1 -Variant Layer
+# Or for TP
+pwsh -NoProfile -File .\Build-Q4TP.ps1 -Variant Tensor
 ```
 
 Copy the entire working b12973 installation, including ROCm data directories, to a separate test directory. Place the new DLL printed by the build in the **test copy** beside `llama-server.exe`, replacing that copy's `ggml-base.dll`. Verify `--list-devices` in the copy. Keep the unmodified installation for the control run and rollback. Do not install this DLL system-wide.
@@ -55,7 +102,7 @@ $coordinatorIP = Read-Host 'Coordinator USB4 IPv4'
 
 The peer listens on its USB4 address, TCP port 50195. The script restricts the temporary rule to the selected adapter, executable, port and peer pair. The `-c` option enables the upstream disk cache. Check disk space on both machines. For the large model the cache alone can consume tens of GB.
 
-## Coordinator and benchmark
+## TP coordinator and benchmark
 
 In a separate PowerShell on the coordinator, from this repository:
 
@@ -63,8 +110,8 @@ In a separate PowerShell on the coordinator, from this repository:
 $test = Read-Host 'Patched b12973 directory'
 $peerIP = Read-Host 'Peer USB4 IPv4'
 $first = Read-Host 'Full path to first GGUF'
-.\Start-USB4.ps1 -Role Coordinator -Bin $test -Other $peerIP -Model $first -Check
-.\Start-USB4.ps1 -Role Coordinator -Bin $test -Other $peerIP -Model $first
+.\Start-USB4.ps1 -Role Coordinator -Mode Tensor -Bin $test -Other $peerIP -Model $first -Check
+.\Start-USB4.ps1 -Role Coordinator -Mode Tensor -Bin $test -Other $peerIP -Model $first
 ```
 
 The server listens on loopback port 18085. For the optional DeepSeek draft run, stop the coordinator and restart the peer before repeating the coordinator command with `-Draft $draftFile`. Supply a full path in `$draftFile`. The test used `--spec-type draft-dspark` and three draft tokens. Check the log for accepted draft tokens.

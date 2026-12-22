@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$ModelAlias,
     [ValidateRange(1,65535)][int]$Port=18085,
     [switch]$Soak,
+    [switch]$Coding,
     [switch]$PrintAnswers
 )
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,11 @@ if($Soak){
     $cases += $cases[1],$cases[0]
 }
 $limit = if($Soak){1050}else{256}
+if($Coding){
+    if($Soak){throw 'Use -Soak and -Coding in separate sessions'}
+    $cases=@($cases[0])+@(Get-Content "$PSScriptRoot/coding/prompts.json" -Raw -Encoding utf8|ConvertFrom-Json)
+    $limit=768
+}
 $errorsFound = 0
 foreach($item in $cases){
     $req=@{
@@ -40,7 +46,7 @@ foreach($item in $cases){
         'checklist' {foreach($word in '屏幕','内存','硬盘','电池','接口'){$ok=$ok -and $answer.Contains($word)}}
     }
     if(!$ok){$errorsFound++}
-    [pscustomobject]@{
+    $result=[ordered]@{
         workload=$item.key
         basic_check=$ok
         finish=$choice.finish_reason
@@ -48,6 +54,16 @@ foreach($item in $cases){
         decode_tok_s=$t.predicted_per_second
         prompt_ms=$t.prompt_ms
         decode_ms=$t.predicted_ms
+        request_seconds=[math]::Round(($t.prompt_ms+$t.predicted_ms)/1000,3)
     }
+    if($Coding){
+        # Surface wrappers or explanations without executing generated text.
+        $result['plain_format']=switch($item.key){
+            'python' {$answer -cmatch '^def\s+select_quotes\s*\(' -and $answer -notmatch '\x60{3}'}
+            'sql' {$answer -match '^(?:SELECT|WITH)\b[^;]*;?\s*$' -and $answer -notmatch '\x60{3}'}
+            default {$null}
+        }
+    }
+    [pscustomobject]$result
 }
 if($errorsFound){throw "$errorsFound basic checks failed. Inspect the answers before using timings."}

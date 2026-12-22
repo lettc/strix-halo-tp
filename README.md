@@ -1,10 +1,16 @@
 # Strix Halo TP
 
-**Two Ryzen AI Max+ 395 PCs, one USB4 cable, Windows and ROCm.** An experimental llama.cpp patch for tensor-parallel (TP) inference across a local GPU and a remote RPC GPU.
+**One or two Ryzen AI Max+ 395 PCs, Windows and ROCm.** Run Qwen4 locally or split DeepSeek across two GPUs over USB4. Includes separate experimental llama.cpp patches for loading layer-split weights and for tensor parallelism (TP).
 
 [中文说明](README.zh-CN.md) · [Reproduction guide](GUIDE.md) · [Measurements](RESULTS.md) · [CSV](results.csv) · [Patch](q4-tp-overlap.patch)
 
-On a fixed 162-token Qwen4 laptop-inspection answer, the patch took dual-machine TP from **3.89 to 20.02 tokens/s**. Both runs used the same working weight-loading settings. The **5.14×** ratio compares two TP runs. Single-machine Qwen4 was still faster in our quote test.
+**New measurements** — [Python and SQL](RESULTS.md#coding) · [DeepSeek layer placement](RESULTS.md#deepseek-layer-sweep) · [24 requests](layer-runs.csv). Starting the layers on the peer and finishing on the coordinator brought DeepSeek quote decoding from 15.68 to **20.50 tokens/s**. The first quote still took 3.76 s including prompt processing.
+
+On the Python task, single Qwen4 took 4.01 s and dual DeepSeek 8.61 s. Both passed all 100 inputs. On SQL, DeepSeek returned one correct statement in 6.63 s. Qwen4 took 10.75 s and corrected its own failed first query in the same reply. [See the fixture scores](coding/results.csv).
+
+## Original TP experiment
+
+On a fixed 162-token Qwen4 laptop-inspection answer, the TP patch took dual-machine TP from **3.89 to 20.02 tokens/s**. Both runs used the same working weight-loading settings. The **5.14×** ratio compares two TP runs. Single-machine Qwen4 was still faster in our quote test.
 
 | Dual-machine configuration | Quote, tok/s | Checklist, tok/s | Coordinator traffic after loading¹ |
 |---|---:|---:|---:|
@@ -22,9 +28,22 @@ On a fixed 162-token Qwen4 laptop-inspection answer, the patch took dual-machine
 2. **Reuse reduction graphs.** Give auxiliary reduction graphs a fresh UID when the parent graph is rebuilt. The RPC backend can reuse a graph on subsequent steps. This change also affects other meta backend configurations, which we have not tested.
 3. **Overlap transfers and compute.** In the two-device fallback with ROCm first and RPC second, schedule the remote graph first, queue a remote read, collect the local partial, then exchange results. The graph cache and overlap changes are in [one small source patch](q4-tp-overlap.patch). No transport protocol changes.
 
+## Which setup should I use?
+
+| Model and workload | Recommended starting point | Measured quote decode | Prompt + decode |
+|---|---|---:|---:|
+| Qwen4-35B-A3B UD-Q4_K_XL | **Single 395** | **44.67 tok/s** | **1.48 s** |
+| Same Qwen4, comparison | Two 395s, 50:50 layer split | 33.33 tok/s | 2.46 s |
+| Same Qwen4, comparison | Two 395s, patched TP | 18.12 tok/s | 3.55 s |
+| DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS | **Two 395s, peer first 20:21 + staging + DSpark** | **20.50 tok/s** | 3.76 s |
+| Same DeepSeek, historical comparison | Two 395s, 55:45 layer split + DSpark | 15.71 tok/s | 2.85 s |
+| Same DeepSeek, comparison | Two 395s, patched TP + DSpark | 16.28 tok/s | 3.17 s |
+
+Same Chinese quote prompt, same quantization within each model, 256K configured. Qwen4 generated 60, 64 and 43 tokens respectively, so response times include a length difference. DeepSeek generated 26 tokens in each case. Its weights outside the lazy table alone occupy about 154 GiB. We have no single-128-GiB DeepSeek result for this configuration. Do not compare different models as a speedup.
+
 ## What to run
 
-Use the [Windows guide](GUIDE.md) with **llama.cpp b12973** on both computers. Build the patched `ggml-base.dll` for a separate coordinator directory. Keep the peer on stock b12973. The scripts do not install drivers, change firmware or download models.
+Use the [Windows guide](GUIDE.md) with **llama.cpp b12973**. Single-machine inference needs only the stock package. For the staged loader use `-Variant Layer` and `-StageWeights`. Build the patched `ggml-base.dll` for a separate coordinator directory. Keep the peer on stock b12973. The scripts do not install drivers, change firmware or download models.
 
 > [!WARNING]
 > Upstream [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/blob/b12973/tools/rpc/README.md) is experimental and insecure. Use two trusted, isolated test systems on a dedicated link. Never expose RPC to the internet, shared LANs or sensitive workloads.

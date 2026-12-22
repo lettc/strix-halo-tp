@@ -1,0 +1,5 @@
+model,mode,workload,finish,output_tokens,decode_tok_s,prompt_ms,decode_ms,request_seconds,ready_seconds,plain_format,first_passed,final_passed,fixtures,draft_accepted,draft_proposed
+Qwen4-35B-A3B,single,python,stop,165,44.789114,350.458,3661.604,4.012,24.943,yes,100,100,100,,
+Qwen4-35B-A3B,single,sql,stop,459,44.134484,367.686,10377.373,10.745,24.943,no,0,8,8,,
+DeepSeek-V4.1-Flash-1214,layer_peerfirst_staged_dspark3,python,stop,168,26.892209,2401.866,6209.977,8.612,462.616,yes,100,100,100,123,132
+DeepSeek-V4.1-Flash-1214,layer_peerfirst_staged_dspark3,sql,stop,121,26.120374,2034.151,4594.115,6.628,462.616,yes,8,8,8,87,99

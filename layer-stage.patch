@@ -1,0 +1,62 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 88def15..2693642 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -6,6 +6,7 @@
+ #   define NOMINMAX
+ #endif
+ #include <windows.h>
++#include <thread>
+ #endif
+ 
+ #include "ggml-backend.h"
+@@ -541,7 +542,49 @@ void ggml_backend_tensor_set(struct ggml_tensor * tensor, const void * data, siz
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
+ 
++#ifdef _WIN32
++    // Opt-in loader experiment. Keep the original whole-tensor RPC cache keys.
++    static const bool stage = [] {
++        const char * flag = getenv("STRIX_STAGE_WEIGHTS");
++        return flag && strcmp(flag, "1") == 0;
++    }();
++    if (stage && buf->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && offset == 0 &&
++        size >= (32ull << 20) && size <= (2ull << 30) && size == ggml_nbytes(tensor)) {
++        const char * name = ggml_backend_buffer_name(buf);
++        MEMORY_BASIC_INFORMATION mbi = {};
++        if ((strncmp(name, "ROCm", 4) == 0 || strncmp(name, "RPC", 3) == 0) &&
++            VirtualQuery(data, &mbi, sizeof(mbi)) && mbi.Type == MEM_MAPPED) {
++            // Let simultaneous page faults keep several reads in flight. The buffer
++            // lives only through this synchronous call. Never stage the lazy table.
++            auto tmp = static_cast<unsigned char *>(VirtualAlloc(nullptr, size,
++                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++            if (tmp) {
++                const auto * src = static_cast<const unsigned char *>(data);
++                const size_t stripe = (size / 8) & ~size_t(65535);
++                auto copy = [&](size_t i) {
++                    const size_t end = i == 7 ? size : (i + 1) * stripe;
++                    memcpy(tmp + i * stripe, src + i * stripe, end - i * stripe);
++                };
++                std::thread workers[7];
++                size_t started = 0;
++                try {
++                    for (; started < 7; ++started) {
++                        workers[started] = std::thread(copy, started);
++                    }
++                } catch (...) {
++                    // If a worker cannot start, the caller handles its range.
++                }
++                for (size_t i = started; i < 8; ++i) { copy(i); }
++                for (size_t i = 0; i < started; ++i) { workers[i].join(); }
++                GGML_LOG_INFO("Strix staging %.2f MiB to %.4s\n", size / 1048576.0, name);
++                buf->iface.set_tensor(buf, tensor, tmp, offset, size);
++                VirtualFree(tmp, 0, MEM_RELEASE);
++                return;
++            }
++        }
++    }
++#endif
+     buf->iface.set_tensor(buf, tensor, data, offset, size);
+ }
+ 
+ void ggml_backend_tensor_get(const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {

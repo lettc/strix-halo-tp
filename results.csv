@@ -1,4 +1,6 @@
 model,mode,patch,dspark,workload,output_tokens,decode_tok_s,request_seconds,ready_seconds,load_tx_bytes,run_tx_bytes
+Qwen4-35B-A3B,single,stock,no,quote,60,44.674768,1.481,21.639,0,0
+Qwen4-35B-A3B,layer,stock,no,quote,64,33.333157,2.461,69.897,560710889,1066011301
 Qwen4-35B-A3B,TP2,stock,no,quote,43,3.889727,11.934,145.038,12315166694,26823959557
 Qwen4-35B-A3B,TP2,stock,no,checklist,162,3.891807,42.475,145.038,12315166694,26823959557
 Qwen4-35B-A3B,TP2,cache-only,no,quote,43,11.276724,4.990,145.553,12251760814,13953638576

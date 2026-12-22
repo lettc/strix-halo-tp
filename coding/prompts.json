@@ -1,0 +1,10 @@
+[
+  {
+    "key": "python",
+    "prompt": "只输出可直接运行的 Python 3 函数，不要 Markdown、解释、导入或类型注解。实现 select_quotes(rows, qty, budget)，rows 是字典列表，字段 sku、vendor 为字符串，price、stock 为非负整数，qty 为正整数，budget 为非负整数。每条报价独立，不能合并库存。过滤库存不足或 price*qty 超过预算的行。每种 sku 仅保留总价最低的报价，同价选 vendor 字典序最小者。返回 (sku, vendor, 总价) 元组列表，按总价升序再按 sku 升序。不得更改输入，空结果返回空列表。"
+  },
+  {
+    "key": "sql",
+    "prompt": "只输出一条可执行的 SQLite SELECT 或 WITH 查询，不要 Markdown 或解释。修复这个错误查询：SELECT v.id, SUM(l.qty*l.price) FROM vendors v JOIN orders o ON o.vendor_id=v.id JOIN lines l ON l.order_id=o.id JOIN shipments s ON s.order_id=o.id GROUP BY v.id。表 vendors(id 主键)、orders(id 主键, vendor_id, status)、lines(order_id, qty, price)、shipments(order_id, tracking)。同一订单可能有多条发货记录。只统计 status='paid' 且至少有一条发货记录的订单，每条明细应计一次，金额相同的两条明细也都要计入。返回所有供应商的 id 和合计金额，没有符合条件的订单则金额为 0，按 id 升序。"
+  }
+]

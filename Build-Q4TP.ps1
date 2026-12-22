@@ -1,5 +1,7 @@
 #Requires -Version 7.2
-# Rebuild the isolated b12973 test library without replacing any installed library.
+# Build one b12973 test library without replacing any installed library.
+[CmdletBinding()]
+param([ValidateSet('Tensor','Layer')][string]$Variant='Tensor')
 $ErrorActionPreference='Stop'
 $vswhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -16,7 +18,8 @@ try{
     if($LASTEXITCODE -or (Get-FileHash src.tar.gz).Hash -ne 'AA3A3654BAE960F9F2FDDDB8031AD5F10F688432685BF6046D2F0407AD581442'){throw 'b12973 archive digest mismatch'}
     tar.exe -xf src.tar.gz
     if($LASTEXITCODE){throw 'extract failed'}
-    git -C llama.cpp-b12973 apply "$PSScriptRoot\q4-tp-overlap.patch"
+    $diff=if($Variant -eq 'Layer'){'layer-stage.patch'}else{'q4-tp-overlap.patch'}
+    git -C llama.cpp-b12973 apply "$PSScriptRoot\$diff"
     if($LASTEXITCODE){throw 'source patch failed'}
     & cmd.exe /d /c 'call "%VCQ4%" >nul && cmake -S llama.cpp-b12973 -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DGGML_RPC=ON -DGGML_CCACHE=OFF >config.log 2>&1 && cmake --build build --target ggml-base -j 6 >build.log 2>&1'
     if($LASTEXITCODE){throw "Build failed, see $work"}
