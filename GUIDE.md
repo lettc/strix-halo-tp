@@ -103,6 +103,54 @@ The coordinator writes to `%LOCALAPPDATA%\StrixTPv2` by default. Add `-StorePath
 
 Only use trusted weights and private cache directories. The manifest checksum covers metadata. A same-size corrupt peer file can still be accepted. If in doubt, stop both programs, omit `-TPStore` on both and use a known-good model and fresh RPC cache. To reclaim coordinator space, remove only the dedicated TP cache while stopped. The peer cache may be shared with other runs.
 
+### TP cache without a draft model
+
+Use the same b12973 **TPHost** and **TPPeer** DLLs as in the previous section. The original layer preset and the older `Tensor` build do not implement this store. If you already have the libraries from [5ca9f96](https://github.com/lettc/strix-halo-tp/commit/5ca9f968f8cdfa8c0a074d59949d26911a485630), keep them and update the scripts together.
+
+Start the peer in an elevated terminal on the trusted isolated link, then start the coordinator. Use the USB4 addresses and test directories defined above. Pick a single GGUF or the first shard of a split model. Keep all shards together on the coordinator.
+
+```powershell
+# Peer
+.\Start-USB4.ps1 -Role Peer -Bin $peerBin -Other $coordinatorIP -TPStore
+
+# Coordinator
+$first = Read-Host 'Path to model or first GGUF shard'
+.\Start-USB4.ps1 -Role Coordinator -Bin $test -Other $peerIP -Model $first -TPStore
+```
+
+`-TPStore` selects the two-GPU tensor split and direct I/O. No draft model is loaded. For DeepSeek with DSpark, keep the [paired commands](#cache-tp-weights-across-starts). Caching remains opt-in because it can use significant disk space. The 256K limit, 1:1 split and F16 KV still need to fit the hardware and model. A GGUF filename alone does not imply support. The b12973 ROCm/RPC backend must support that architecture in tensor mode. Some layouts may have few or no eligible weights.
+
+Stop both processes before switching models. Reuse the same stores and change `-Model`. Entries are created during loading, with no separate conversion command. The loader checks the original files and partition layout on every launch. See the `eligible`, `new` and `hits` counters in the main model's `TP store final` line. Additional empty summaries may follow. Keep the original GGUFs available.
+
+### Draft-free measurements
+
+The [six runs](tp-models.csv) used the same TPHost and TPPeer libraries, two 395s, Windows ROCm, equal tensor split, direct reads, lazy loading, one slot, F16 KV, 262144 context, and no draft. The harness kept these settings fixed and disabled only the store flags for each control. The plain tensor launcher without `-TPStore` uses different loading defaults. We used a single USB4 link at MTU 9000. The coordinator had the dense Qwen3.6-27B UD-Q4_K_XL single file and both Qwen4-35B-A3B UD-Q4_K_XL shards. The peer's ordinary RPC disk cache was already in use and remained enabled, including for controls.
+
+Each trial restarted both processes with the peer listening before timing the coordinator through its first healthy response. The OS stayed up. TX counts coordinator bytes sent on the dedicated link during loading. Preparation started with no coordinator entries for that model. Both models shared the same directories. Each launch then answered 37 + 58 and a quote for three items at 6800 plus 150 shipping against a 21000 budget. Answers matched per model after trimming lines. These were short checks with one observation per condition.
+
+At the observed times, the first reload covered the extra preparation cost for the dense model. The MoE model would need about 6 reloads at the same saving per start. This estimate compares cumulative load times only. Measure your own workload before reserving disk space.
+
+### Inspect and prune the TP store
+
+Run these commands locally on each PC. Add the same `-StorePath` used for loading if applicable.
+
+```powershell
+# Coordinator, default store
+.\Manage-TPStore.ps1 -OlderThanDays 30
+.\Manage-TPStore.ps1 -OlderThanDays 30 -Prune -WhatIf
+
+# Peer, existing shared RPC cache (report only)
+.\Manage-TPStore.ps1 -Role Peer
+```
+
+For a **separate, prunable peer cache**, add `-StorePath $peerRoot` to the peer launch and to peer management commands. Start with a new empty local directory. The launcher marks this directory, scopes `LLAMA_CACHE` to that child process and uses the `rpc` subdirectory. Existing shared entries stay in place. Changing the peer root requires filling the new cache. Use a private directory exclusively for this purpose.
+
+```powershell
+.\Manage-TPStore.ps1 -Role Peer -StorePath $peerRoot -OlderThanDays 30 -Prune -WhatIf
+```
+
+**Age means time since last write.** A frequently read entry may qualify. There is no automatic deletion. Review the totals, stop both servers, and omit `-WhatIf` only when ready to confirm removal. The coordinator counts complete, recognized manifest/partition pairs. The peer counts hexadecimal RPC payload names. Shared peer totals can include other workloads. Unrecognized, incomplete and unrelated files may also consume space. Missing entries are rebuilt when needed.
+
 ## Coding checks
 
 Use a fresh server with either preset. Run the [prompts](coding/prompts.json) in a second PowerShell.

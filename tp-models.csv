@@ -1,0 +1,7 @@
+run,model,store,ready_s,outbound_bytes,eligible,new,hits,arithmetic,total,balance,answers_match
+1,Qwen3.6-27B,off,22.20251,4434254511,0,0,0,95,20550,450,yes
+2,Qwen3.6-27B,prepare,26.8643,4434302956,257,257,0,95,20550,450,yes
+3,Qwen4-35B-A3B,off,23.39728,12124942675,0,0,0,95,20550,450,yes
+4,Qwen4-35B-A3B,prepare,99.67127,12124924884,161,161,0,95,20550,450,yes
+5,Qwen3.6-27B,reload,13.68006,2267198252,257,0,257,95,20550,450,yes
+6,Qwen4-35B-A3B,reload,9.03496,1219223397,161,0,161,95,20550,450,yes

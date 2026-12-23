@@ -27,9 +27,16 @@ param(
     [switch]$Preview
 )
 $ErrorActionPreference='Stop'
-if($TPStore -and !$PairTP){throw 'TPStore requires -PairTP on both hosts'}
-if($PSBoundParameters.ContainsKey('StorePath') -and (!$TPStore -or $Role -ne 'Coordinator' -or [string]::IsNullOrWhiteSpace($StorePath))){
-    throw 'StorePath requires a coordinator running -PairTP -TPStore'
+if($TPStore){
+    if($Role -eq 'Single' -or $StreamCache -or $Pipeline -or $StageWeights -or $DirectIO -or $AutoDraft -or $GateDraft -or $DraftOnly){
+        throw 'TPStore requires a dedicated peer or tensor coordinator without layer options'
+    }
+    if($PSBoundParameters.ContainsKey('Mode') -and $Mode -ne 'Tensor'){throw 'TPStore requires tensor mode'}
+    $Mode='Tensor'
+    if($Draft -and !$PairTP){throw 'Use -PairTP for the DSpark preset or omit -Draft'}
+}
+if($PSBoundParameters.ContainsKey('StorePath') -and (!$TPStore -or [string]::IsNullOrWhiteSpace($StorePath))){
+    throw 'StorePath requires -TPStore and a nonempty directory'
 }
 if($PairTP){
     if($Role -eq 'Single' -or $StreamCache -or $Pipeline -or $StageWeights -or $DirectIO -or $AutoDraft -or $GateDraft){
@@ -45,11 +52,16 @@ if($PairTP){
 function Invoke-TestExecutable([string]$File,[string[]]$Arguments){
     $priorValues=@{}
     try{
-        if($PairTP){
+        if($PairTP -or $TPStore){
             $settings=@{STRIX_RPC_GATHER='1';GGML_CUDA_DISABLE_GRAPHS='1'}
             $settings.STRIX_TP_FULL=if($TPStore){'1'}else{$null}
             $settings.STRIX_TP_STORE=$null
-            if($TPStore -and $Role -eq 'Peer'){$settings.STRIX_STREAM_CACHE='1'}
+            if($TPStore -and $Role -eq 'Peer'){
+                $settings.STRIX_STREAM_CACHE='1'
+                if($StorePath){
+                    $settings.LLAMA_CACHE=& "$PSScriptRoot\Manage-TPStore.ps1" -Role Peer -StorePath $StorePath -Initialize
+                }
+            }
             if($Role -eq 'Coordinator'){
                 if($TPStore){
                     $path=if($StorePath){
@@ -58,10 +70,12 @@ function Invoke-TestExecutable([string]$File,[string[]]$Arguments){
                         Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'StrixTPv2'
                     }
                     $settings.STRIX_TP_STORE=[IO.Directory]::CreateDirectory($path).FullName
-                    Write-Host 'TP cache enabled. Allow about 81 GB of extra storage per host.'
+                    Write-Host 'TP cache enabled. Check free space on both PCs before loading a new model.'
                 }
-                $settings+=@{LLAMA_DFLASH_DEV='0';STRIX_TP_ADVANCE='1';STRIX_TP_DUPLEX='1'
-                    STRIX_TP_LEAVES='1';STRIX_TP_POLL='1';STRIX_TP_ROWS42='1';STRIX_TP_BALANCE='1'}
+                $settings+=@{STRIX_TP_ADVANCE='1';STRIX_TP_DUPLEX='1';STRIX_TP_LEAVES='1';STRIX_TP_POLL='1'}
+                if($PairTP){
+                    $settings+=@{LLAMA_DFLASH_DEV='0';STRIX_TP_ROWS42='1';STRIX_TP_BALANCE='1'}
+                }
             }
             foreach($key in $settings.Keys){
                 $priorValues[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
@@ -165,7 +179,7 @@ if($Role -eq 'Peer'){
                 $options+=@('-lm','mmap','-lzm','auto','-fa','auto')
             }
         }else{
-            $loadMode=if($PairTP){'dio'}else{'none'}
+            $loadMode=if($PairTP -or $TPStore){'dio'}else{'none'}
             $options+=@('-dev','ROCm0,RPC0','-sm','tensor','-ts','1,1','-ctk','f16','-ctv','f16','-lm',$loadMode,'-lzm','on','-fa','on')
         }
     }

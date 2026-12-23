@@ -105,6 +105,18 @@ try {
     foreach($row in $reloads){
         if($row.hits -ne '360' -or $row.eligible -ne $row.hits){throw 'Incomplete TP cache reload'}
     }
+    $switchRuns=Import-Csv .\tp-models.csv
+    if(($switchRuns.run -join ',') -ne '1,2,3,4,5,6' -or @($switchRuns | Group-Object model).Count -ne 2){throw 'TP model sequence'}
+    foreach($model in $switchRuns | Group-Object model){
+        $off,$build,$use=$model.Group
+        if(($model.Group.store -join ',') -ne 'off,prepare,reload' -or [int]$build.eligible -le 0 -or
+           $build.new -ne $build.eligible -or $use.eligible -ne $build.eligible -or $use.hits -ne $use.eligible -or
+           $use.new -ne '0' -or $build.hits -ne '0'){throw 'TP model cache accounting'}
+        foreach($trial in $model.Group){
+            if([double]$trial.ready_s -le 0 -or [long]$trial.outbound_bytes -le 0 -or $trial.answers_match -ne 'yes' -or
+               $trial.arithmetic -ne '95' -or $trial.total -ne '20550' -or $trial.balance -ne '450'){throw 'TP model measurements'}
+        }
+    }
     $allocRuns=Import-Csv .\allocation.csv
     if($allocRuns.Count -ne 18){throw 'Expected two allocation trials'}
     foreach($label in 'serial','parallel'){
@@ -163,7 +175,12 @@ try {
         $cachePath=Join-Path $tmp.FullName 'unused'
         $cached=(& .\Start-USB4.ps1 @argsForTest -Mode Tensor -PairTP -Draft $fake.FullName -TPStore -StorePath $cachePath) -join ' '
         if($cached -ne $fast -or (Test-Path -LiteralPath $cachePath)){throw 'TP cache preview changed arguments or wrote files'}
-        try{& .\Start-USB4.ps1 @argsForTest -TPStore;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'TPStore requires*'){throw}}
+        $generic=(& .\Start-USB4.ps1 @argsForTest -TPStore -StorePath $cachePath) -join ' '
+        if(!$generic.Contains('-sm tensor -ts 1,1') -or !$generic.Contains('-lm dio -lzm on') -or
+           $generic.Contains('--spec') -or $generic.Contains('-md ') -or (Test-Path -LiteralPath $cachePath)){throw 'Draft-free TP preview'}
+        try{& .\Start-USB4.ps1 @argsForTest -Mode Layer -TPStore;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'TPStore requires*'){throw}}
+        try{& .\Start-USB4.ps1 @argsForTest -TPStore -Draft $fake.FullName;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'Use -PairTP*'){throw}}
+        try{& .\Start-USB4.ps1 -Role Single -Bin $tmp.FullName -Model $fake.FullName -TPStore -Preview;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'TPStore requires*'){throw}}
         try{& .\Start-USB4.ps1 @argsForTest -StorePath $cachePath;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'StorePath requires*'){throw}}
         foreach($expected in '-sm tensor -ts 1,1','-lm dio -lzm on','-c 262144','--spec-type draft-dspark','-devd ROCm0','--spec-draft-n-max 5','--spec-draft-p-min 0'){
             if(!$fast.Contains($expected)){throw "PairTP missing $expected"}
@@ -181,6 +198,7 @@ try {
         Remove-Item -LiteralPath $tmp.FullName
     }
     'Single, both layer placements, TP and invalid options passed'
+    & .\tests\store-maintenance.ps1
 } finally {
     Pop-Location
 }

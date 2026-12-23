@@ -4,6 +4,19 @@
 
 [中文说明](README.zh-CN.md) · [Reproduction guide](GUIDE.md) · [Measurements](RESULTS.md) · [CSV](results.csv) · [Patch](q4-tp-overlap.patch)
 
+## Automatic TP cache without a draft model
+
+Use `-TPStore` on both PCs and point `-Model` to the GGUF or first shard. The loader prepares eligible partitions on the first run and checks existing entries when you switch back. Keep the original model. This requires the TPHost and TPPeer builds, a compatible tensor-parallel model and extra disk space. The first load may be slower. DeepSeek with DSpark keeps its existing paired command.
+
+[Draft-free commands](GUIDE.md#tp-cache-without-a-draft-model) · [Inspect storage and preview cleanup](GUIDE.md#inspect-and-prune-the-tp-store)
+
+| Model | Store off (s) | Prepare (s) | Reload after switch (s) | Off TX (GB) | Reload TX (GB) | Hits |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.6-27B | 22.20 | 26.86 | 13.68 | 4.43 | 2.27 | 257/257 |
+| Qwen4-35B-A3B | 23.40 | 99.67 | 9.03 | 12.12 | 1.22 | 161/161 |
+
+In [six launches](tp-models.csv) on the two 395s, we alternated a dense Qwen3.6 UD-Q4_K_XL and a Qwen4 MoE UD-Q4_K_XL in one store. Each model returned the same arithmetic and purchase-quote answers across all three conditions. Both processes restarted between trials. See [measurement conditions](GUIDE.md#draft-free-measurements) before extrapolating.
+
 ## DeepSeek on two 395s
 
 The [TP + DSpark preset](GUIDE.md#deepseek-tensor-parallelism-with-dspark) decoded the same Python and SQL answers at **about 36 tokens/s** versus **27.46 tokens/s** for our earlier two-machine layer run. Both used all six routed experts. The draft depth and execution settings also changed.
