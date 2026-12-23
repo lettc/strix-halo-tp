@@ -14,7 +14,7 @@ $first = Read-Host 'Qwen4 first GGUF'
 .\Start-USB4.ps1 -Role Single -Bin $bin -Model $first
 ```
 
-**DeepSeek on two machines.** Start the [streaming peer](#optional-peer-cache-reader) first. For the fastest cached startup tested here, use the [coordinator pipeline](#coordinator-pipeline). The peer handles the first group of layers. The final layers and the separate DSpark draft share the coordinator GPU.
+**DeepSeek on two machines.** Start the [streaming peer](#optional-peer-cache-reader) first. Use the [coordinator pipeline](#coordinator-pipeline) for the baseline or the [indexed coordinator](#coordinator-index) for faster repeat starts. The peer handles the first group of layers. The final layers and the separate DSpark draft share the coordinator GPU.
 
 ```powershell
 $bin = Read-Host 'Coordinator b12973 directory'
@@ -47,6 +47,44 @@ For either preset, run `.\Benchmark.ps1 -ModelAlias tp-test -Soak -PrintAnswers`
 
 **Change since the first release** — Coordinator now defaults to Layer with `-Placement PeerFirst` (`RPC0,ROCm0`, split weights `20,21`). Select `-Placement HostFirst` for the previous layer preset (`ROCm0,RPC0`, `55,45`). For a stock control use the original coordinator directory and omit `-StageWeights`. The stock DLL ignores the staging variable. Check for `Strix staging` in the modified server log. Use `-Mode Tensor` explicitly for the original TP experiment.
 
+## DeepSeek tensor parallelism with DSpark
+
+Choose this experiment for sustained generation on the coding pair. The [indexed layer preset](#coordinator-index) has much lower startup traffic. Read [hardware requirements](#hardware-and-prerequisites) and the [peer precautions](#peer) before starting. Use two separate test copies of the full Windows ROCm b12973 distribution. Keep the original installation intact. The scripts require PowerShell 7.2 or later.
+
+Build from the repository with the MSVC x64 toolchain on one Windows machine. Both commands verify the b12973 source archive. The last lines print the **new DLL paths and hashes**. Copy only the named libraries to the matching test copy, preserving its other ROCm dependencies.
+
+```powershell
+.\Build-Q4TP.ps1 -Variant TPPeer
+.\Build-Q4TP.ps1 -Variant TPHost
+```
+
+| Test copy | Files to replace | Build |
+|---|---|---|
+| Peer | `ggml-rpc.dll` | TPPeer |
+| Coordinator | `ggml-base.dll`, `ggml-rpc.dll`, `llama.dll` | TPHost |
+
+Use a trusted, isolated USB4 link. In an elevated shell on the peer, run the following and leave it running.
+
+```powershell
+$peerBin = Read-Host 'Peer test directory'
+$coordinatorIP = Read-Host 'Coordinator USB4 IPv4'
+.\Start-USB4.ps1 -Role Peer -Bin $peerBin -Other $coordinatorIP -PairTP
+```
+
+On the coordinator use all six UD-IQ2_XXS shards in the same directory and the matching DSpark Q8_0 file. Enter the first shard as the model path. Use `-Preview` to inspect the coordinator arguments without connecting.
+
+```powershell
+$test = Read-Host 'Coordinator test directory'
+$peerIP = Read-Host 'Peer USB4 IPv4'
+$first = Read-Host 'First DeepSeek V4.1 Flash 1214 GGUF shard'
+$draftFile = Read-Host 'Matching DSpark Q8_0 GGUF'
+.\Start-USB4.ps1 -Role Coordinator -Mode Tensor -PairTP -Bin $test -Other $peerIP -Model $first -Draft $draftFile
+```
+
+Once ready, run `./Benchmark.ps1 -ModelAlias tp-test -Coding -PrintAnswers` in another shell on the coordinator. Follow the [coding checks](#coding-checks). Compare the sum of the two output token counts minus two, divided by the sum of their decode times in seconds. [Measurements and limitations](TP.md) include the model load time separately.
+
+`-PairTP` selects a local five-position DSpark draft, minimum draft probability 0, direct I/O, lazy table loading, equal TP, F16 KV, one slot and 262144 context. It turns off HIP graph replay on both machines. The indexed prefetch path is for layer splitting. Use separate test directories and restart both processes when switching configurations. To roll back, stop the coordinator, stop the peer and use your original b12973 directories without `-PairTP`. See [shutdown](#shutdown-and-rollback).
+
 ## Coding checks
 
 Use a fresh server with either preset. Run the [prompts](coding/prompts.json) in a second PowerShell.
@@ -68,7 +106,7 @@ The script executes the Python file and runs the query against in-memory SQLite 
 ## Hardware and prerequisites
 
 - Two trusted, isolated Ryzen AI Max+ 395 machines with Radeon 8060S graphics, 128 GiB unified memory each. Both test hosts had 96 GiB reserved for graphics. The scripts leave the memory split alone.
-- One direct USB4 cable. We used a 20 Gbit/s link and IPv4 MTU 9000 during benchmarking. The public scripts leave MTU unchanged. Close other GPU workloads and keep both PCs powered.
+- One direct USB4 cable. We used IPv4 MTU 9000 during benchmarking. The public scripts leave MTU unchanged. Close other GPU workloads and keep both PCs powered.
 - Windows, PowerShell 7.2+, Git, curl and tar. On the build machine install Visual Studio Build Tools with Desktop development with C++, MSVC x64, Windows SDK, CMake and Ninja. Verify that Git, curl and tar are on PATH.
 - The [upstream b12973 release](https://github.com/ggml-org/llama.cpp/releases/tag/b12973), file `llama-b12973-bin-win-rocm-10.0-x64.zip`. Use matching binaries and working ROCm dependencies on both machines. Check the release digest. Keep your working installation intact. DLLs from other releases may not be ABI compatible.
 
@@ -84,6 +122,33 @@ Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred |
 ```
 
 Confirm a `ROCm0` GPU, one active USB4 P2P adapter and distinct link-local IPv4 addresses on the cable. If these checks fail, resolve the adapter or ROCm setup first. Recheck addresses if you change cables. Both machines should already have an operational network stack.
+
+## Coordinator index
+
+Build in a fresh directory with PowerShell 7.2+, Visual Studio C++ and an NTFS temporary directory with readable USN records.
+
+```powershell
+.\Build-Q4TP.ps1 -Variant Index
+```
+
+For offline rebuilds pass `-SourceArchive` with the full path to a previous b12973 `src.tar.gz`. The script verifies its SHA-256 before extraction. Use `-Jobs` to adjust the default six parallel build jobs. The build applies [the pipeline](rpc-pipeline.patch) first, then [the index extension](rpc-index.patch), and runs [the record tests](tests/index.cpp).
+
+Copy **both** printed files, `llama.dll` and `ggml-rpc.dll`, into a separate copy of the b12973 **coordinator** installation. Keep the streaming peer unchanged. Start both roles as above. On the coordinator use the new directory with `-DirectIO -Pipeline -DraftOnly`, then add the switches below. The draft-only switch disables n-gram lookup for timing comparisons. The model and draft both stay enabled.
+
+| Coordinator switches added | Action |
+|---|---|
+| None | Pipeline with the local index disabled |
+| `-Index` | Populate missing records or reuse verified records in loading order |
+| `-Index -Prefetch` | Probe existing records on one worker during local loading, then join before processing the peer context |
+| `-Index -Prefetch -ParallelAlloc` | Also reserve the independent peer buffer concurrently with the local GPU allocation |
+
+The Index build also applies [the allocation patch](rpc-alloc.patch). The allocation worker runs only for eligible direct-I/O loads and skips mapped, lazy or view-backed contexts. Confirm `Strix allocation` in the coordinator log. The local lead is time until the loader requests the peer allocation result. The join time is any additional wait at that point.
+
+Use a fresh build directory after changing the loader header. A stale object compiled with the previous layout can cause a crash while finishing the load. The supplied builder uses a new directory on every invocation.
+
+Use a trusted, private, immutable model directory and trusted peer cache. Versioned records in `%LOCALAPPDATA%\StrixIndexV1` contain file identity, timestamps, USN, byte range, RPC key and a checksum. The checksum detects damaged records. Anyone with write access could forge one. FNV remains the upstream cache key. Always verify downloaded model files independently. Disable indexing when changing weights or diagnosing a suspect peer cache.
+
+Only eligible contiguous RPC weights take the fast path. Unavailable identity data, busy files, changed records, absent extensions and peer misses fall back to normal reads. The peer still reads its own weights. Check the logged `Strix index` hits and bytes skipped, plus `Strix prefetch` hits and join time. To roll back, use the prior directory and omit both index switches.
 
 ## Coordinator pipeline
 

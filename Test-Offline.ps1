@@ -80,6 +80,30 @@ try {
         if($item.draft_depth -eq '0' -and $item.draft_proposed){throw 'unexpected proposals'}
         if([int]$item.draft_accepted -gt [int]$item.draft_proposed){throw 'invalid draft counts'}
     }
+    $tp=Import-Csv .\tp-coding.csv
+    $pairRuns=@($tp | Group-Object trial)
+    if($pairRuns.Count -ne 7){throw 'Missing paired TP measurements'}
+    foreach($session in $pairRuns){
+        $pair=$session.Group
+        if(($pair.workload -join ',') -ne 'python,sql' -or ($pair.generated -join ',') -ne '168,121'){throw 'Unexpected code workloads'}
+        foreach($row in $pair){
+            $rate=1000*([int]$row.generated-1)/[double]$row.decode_ms
+            if([math]::Abs($rate-[double]$row.decode_tok_s) -gt 0.0001 -or $row.match -ne 'yes'){throw 'Invalid paired TP data'}
+        }
+        if($pair[0].ready_s -ne $pair[1].ready_s -or [double]$pair[0].ready_s -le 0){throw 'Invalid TP startup data'}
+    }
+    $allocRuns=Import-Csv .\allocation.csv
+    if($allocRuns.Count -ne 18){throw 'Expected two allocation trials'}
+    foreach($label in 'serial','parallel'){
+        $batch=@($allocRuns|Where-Object trial -eq $label)
+        if(($batch.workload -join ',') -ne 'math,python,sql,math,quote,checklist,guide,quote,math'){throw "Unexpected request order in $label"}
+        if(($batch.tokens -join ',') -ne '2,168,121,2,26,161,658,26,2'){throw "Unexpected output lengths in $label"}
+        if(@($batch.ready_seconds|Select-Object -Unique).Count -ne 1){throw 'Inconsistent readiness'}
+        foreach($item in $batch){
+            if($item.finish -ne 'stop' -or $item.matches_control -ne 'True'){throw "Mismatch in $label"}
+            if([long]$item.total_tx_bytes -lt [long]$item.load_tx_bytes -or [double]$item.ready_seconds -le 0){throw 'Invalid allocation counters'}
+        }
+    }
     foreach($m in (Get-ChildItem *.md)){
         foreach($link in [regex]::Matches((Get-Content $m -Raw -Encoding utf8),'\]\(([^)]+)\)')){
             $target=$link.Groups[1].Value.Split('#')[0]
@@ -100,6 +124,13 @@ try {
         $pipe=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -Pipeline) -join ' '
         $auto=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -AutoDraft) -join ' '
         if(!$pipe.Contains('-devd ROCm0') -or !$pipe.Contains('-lm dio -lzm on')){throw 'pipeline'}
+        $idx=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -Pipeline -Index -Prefetch -DraftOnly) -join ' '
+        if(!$idx.Contains('--spec-type draft-dspark') -or $idx.Contains('ngram') -or !$idx.Contains('-ts 20,21')){throw 'indexed placement'}
+        $alloc=(& .\Start-USB4.ps1 @argsForTest -Draft $fake.FullName -DirectIO -Pipeline -Index -Prefetch -ParallelAlloc -DraftOnly) -join ' '
+        if($idx -ne $alloc){throw 'allocation changed inference arguments'}
+        try{& .\Start-USB4.ps1 @argsForTest -ParallelAlloc;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -Prefetch*'){throw}}
+        try{& .\Start-USB4.ps1 @argsForTest -Index;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -Pipeline*'){throw}}
+        try{& .\Start-USB4.ps1 @argsForTest -Prefetch;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -Index*'){throw}}
         if(!$pipe.Contains('--spec-type ngram-map-k,draft-dspark --spec-ngram-map-k-size-n 5 --spec-ngram-map-k-size-m 3')){throw 'lookup arguments'}
         if($direct.Contains('ngram') -or $auto.Contains('ngram')){throw 'unexpected lookup'}
         if($auto.Contains('-devd') -or !$auto.Contains('--spec-type draft-dspark')){throw 'draft placement'}
@@ -115,6 +146,13 @@ try {
         if(!$peer.Contains('-dev RPC0,ROCm0 -sm layer -ts 20,21') -or !$peer.Contains('-devd ROCm0 -ngld 99 --spec-draft-n-max 3')){throw 'peer first'}
         if(!$hostFirst.Contains('-dev ROCm0,RPC0 -sm layer -ts 55,45')){throw 'host first'}
         if(!$tensor.Contains('-dev ROCm0,RPC0 -sm tensor -ts 1,1') -or !$tensor.Contains('-lm none -lzm on')){throw 'tensor'}
+        $fast=(& .\Start-USB4.ps1 @argsForTest -Mode Tensor -PairTP -Draft $fake.FullName) -join ' '
+        foreach($expected in '-sm tensor -ts 1,1','-lm dio -lzm on','-c 262144','--spec-type draft-dspark','-devd ROCm0','--spec-draft-n-max 5','--spec-draft-p-min 0'){
+            if(!$fast.Contains($expected)){throw "PairTP missing $expected"}
+        }
+        foreach($bad in @(@{},@{Mode='Tensor'},@{Mode='Tensor';Draft=$fake.FullName;DraftDepth=3})){
+            try{& .\Start-USB4.ps1 @argsForTest -PairTP @bad;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'PairTP requires*'){throw}}
+        }
         try{& .\Start-USB4.ps1 @argsForTest -Mode Tensor -StageWeights;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*Layer coordinator*'){throw}}
         try{& .\Start-USB4.ps1 -Role Coordinator -Mode Layer -Bin $tmp.FullName -Model $fake.FullName -Check;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*Specify the other*'){throw}}
     } finally {

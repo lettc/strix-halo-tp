@@ -1,0 +1,52 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 1a5a421..5b5790a 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2015,6 +2015,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     //     across disjoint ranges of a file (see get_mapping_ranges)
+     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
+ 
++    // Reserve the peer's independent context while the coordinator reserves its
++    // own GPU memory. No mmap, views of other contexts or multi-device buffers.
++    // The future owns the peer buffer until consumed, including early failure.
++    std::future<ggml_backend_buffer_ptr> peer_buffer;
++    ggml_context * alloc_ctx = nullptr;
++    const char * parallel_alloc = std::getenv("STRIX_RPC_ALLOC");
++    const int64_t alloc_start = ggml_time_us();
++    if (parallel_alloc && std::strcmp(parallel_alloc, "1") == 0 &&
++        !ml.no_alloc && !ml.use_mmap && ml.use_direct_io && !ml.check_tensors) {
++        for (auto & [key, owner] : ml.ctx_map) {
++            if (key.lazy || !key.buft || std::strncmp(ggml_backend_buft_name(key.buft), "RPC", 3)) continue;
++            auto * ctx = owner.get();
++            bool eligible = ggml_get_first_tensor(ctx) != nullptr;
++            for (auto * t = ggml_get_first_tensor(ctx); t && eligible; t = ggml_get_next_tensor(ctx, t)) {
++                eligible = !t->view_src && !t->buffer;
++            }
++            if (!eligible) continue;
++            try {
++                peer_buffer = std::async(std::launch::async, [ctx, type = key.buft] {
++                    return ggml_backend_buffer_ptr(ggml_backend_alloc_ctx_tensors_from_buft(ctx, type));
++                });
++                alloc_ctx = ctx;
++            } catch (const std::system_error &) {
++                LLAMA_LOG_WARN("Strix allocation worker unavailable, using normal loading\n");
++            }
++            break;
++        }
++    }
++
+     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+         ggml_backend_buffer_type_t buft = ctx_key.buft;
+         ggml_context * ctx = ctx_ptr.get();
+@@ -2071,6 +2100,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
+                 }
++            } else if (ctx == alloc_ctx) {
++                const int64_t join_start = ggml_time_us();
++                buf = peer_buffer.get().release();
++                LLAMA_LOG_INFO("Strix allocation: %.2f ms local lead, %.2f ms join wait\n",
++                               (join_start - alloc_start)/1000.0, (ggml_time_us() - join_start)/1000.0);
+             } else {
+                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+             }

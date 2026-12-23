@@ -1,0 +1,361 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index fe1a602..7ac8fa2 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1031,6 +1031,25 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
+ }
+ 
++// Local loader extension. A null data pointer is a probe; a miss in that
++// mode must never initialize the destination or suppress a real upload.
++static bool strix_rpc_weight_v1(ggml_tensor * tensor, const void * data, size_t size, uint64_t * hash) {
++    auto * ctx = static_cast<ggml_backend_rpc_buffer_context *>(tensor->buffer->context);
++    if (size != ggml_nbytes(tensor) || !rpc_use_hash_cache(*ctx->dispatcher, tensor, size)) {
++        return false;
++    }
++    const auto wire = serialize_tensor(tensor);
++    if (data) {
++        *hash = fnv_hash(static_cast<const uint8_t *>(data), size);
++    }
++    const rpc_msg_set_tensor_hash_req probe = { wire, 0, *hash };
++    if (ctx->dispatcher->call<RPC_CMD_SET_TENSOR_HASH>(probe).result) return true;
++    if (!data) return false;
++    auto req = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, 1, 0 });
++    ctx->dispatcher->send(RPC_CMD_SET_TENSOR, req, sizeof(*req), data, size, nullptr, 0);
++    return true;
++}
++
+ static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+@@ -3173,6 +3192,9 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
+ }
+ 
+ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (std::strcmp(name, "strix_rpc_weight_v1") == 0) {
++        return (void *) strix_rpc_weight_v1;
++    }
+     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
+         return (void *)ggml_backend_rpc_add_server;
+     }
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 18e4d20..68699b1 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -15,6 +15,9 @@
+ #include <future>
+ #include <regex>
+ #include <unordered_set>
++#if defined(_WIN32) && defined(_MSC_VER)
++#include "strix-index.h"
++#endif
+ 
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+@@ -1731,6 +1734,61 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w,
+     return data;
+ }
+ 
++std::future<llama_model_loader::peer_hits> llama_model_loader::start_peer_reads(ggml_context * ctx) {
++#if defined(_WIN32) && defined(_MSC_VER)
++    const auto * dir = _wgetenv(L"STRIX_RPC_INDEX");
++    const auto * pipeline = std::getenv("STRIX_RPC_PIPELINE");
++    const auto * parallel = std::getenv("STRIX_RPC_PREFETCH");
++    if (!dir || !*dir || !pipeline || strcmp(pipeline, "1") || !parallel || strcmp(parallel, "1") ||
++        use_mmap || !use_direct_io || check_tensors || files.empty()) return {};
++    using lookup_fn = bool (*)(ggml_tensor *, const void *, size_t, uint64_t *);
++    struct probe {
++        ggml_tensor * tensor;
++        lookup_fn lookup;
++        uint64_t hash;
++        std::shared_ptr<strix::index_entry> entry;
++    };
++    std::vector<probe> work;
++    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++        if (!t->buffer || t->view_src || !ggml_is_contiguous(t) || lazy.has(t) ||
++            strncmp(ggml_backend_buffer_name(t->buffer), "RPC", 3)) continue;
++        auto * w = get_weight(ggml_get_name(t));
++        auto bytes = ggml_nbytes(t);
++        if (!w || bytes < 32 * MiB || bytes > 1536 * MiB) continue;
++        const auto & file = files.at(w->idx);
++        const size_t align = file->read_alignment();
++        if (align <= 1 || (((w->offs % align + bytes + align - 1) & ~(align - 1)) + align - 1) > 1536 * MiB) continue;
++        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        if (!reg) continue;
++        auto lookup = reinterpret_cast<lookup_fn>(ggml_backend_reg_get_proc_address(reg, "strix_rpc_weight_v1"));
++        auto entry = std::make_shared<strix::index_entry>();
++        uint64_t hash = 0;
++        if (lookup && entry->init(file->file_id(), w->offs, bytes, dir) && entry->read(hash)) {
++            work.push_back({t, lookup, hash, entry});
++        }
++    }
++    if (work.empty()) return {};
++    std::stable_sort(work.begin(), work.end(), [](const probe & a, const probe & b) {
++        return ggml_nbytes(a.tensor) > ggml_nbytes(b.tensor);
++    });
++    try {
++        return std::async(std::launch::async, [work = std::move(work)] () mutable {
++            peer_hits result;
++            for (auto & p : work) {
++                if (p.lookup(p.tensor, nullptr, ggml_nbytes(p.tensor), &p.hash)) result.insert(p.tensor);
++            }
++            return result;
++        });
++    } catch (const std::system_error &) {
++        LLAMA_LOG_WARN("Strix: peer prefetch unavailable, using synchronous probes\n");
++    }
++#else
++    (void) ctx;
++#endif
++    return {};
++}
++
+ bool llama_model_loader::load_all_data(
+         struct ggml_context * ctx,
+         std::vector<ggml_backend_buffer_t> & bufs,
+@@ -1886,6 +1944,10 @@ bool llama_model_loader::load_all_data(
+         }
+     };
+     ggml_backend_buffer_ptr serial_buf;
++#if defined(_WIN32) && defined(_MSC_VER)
++    const wchar_t * index_dir = _wgetenv(L"STRIX_RPC_INDEX");
++    size_t indexed = 0, skipped = 0, skipped_bytes = 0;
++#endif
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+@@ -1901,6 +1963,15 @@ bool llama_model_loader::load_all_data(
+ 
+         size_t n_size = ggml_nbytes(cur);
+ 
++#if defined(_WIN32) && defined(_MSC_VER)
++        if (!prefetched.empty() && prefetched.erase(cur)) {
++            ++indexed;
++            ++skipped;
++            skipped_bytes += n_size;
++            size_done += n_size;
++            continue;
++        }
++#endif
+         const bool from_mapping = use_mmap || lazy.has(cur);
+ 
+         if (from_mapping) {
+@@ -2017,6 +2088,32 @@ bool llama_model_loader::load_all_data(
+                             ggml_is_contiguous(cur) &&
+                             std::strncmp(ggml_backend_buffer_name(cur->buffer), "RPC", 3) == 0;
+                     auto & slot = slots[submitted % slots.size()];
++                    if (use_slot) serial_buf.reset();
++#if defined(_WIN32) && defined(_MSC_VER)
++                    using lookup_fn = bool (*)(ggml_tensor *, const void *, size_t, uint64_t *);
++                    lookup_fn lookup = nullptr;
++                    std::shared_ptr<strix::index_entry> entry;
++                    if (use_slot && index_dir && *index_dir) {
++                        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer));
++                        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                        if (reg) lookup = reinterpret_cast<lookup_fn>(
++                                ggml_backend_reg_get_proc_address(reg, "strix_rpc_weight_v1"));
++                        if (lookup) {
++                            auto candidate = std::make_shared<strix::index_entry>();
++                            if (candidate->init(file->file_id(), weight->offs, n_size, index_dir)) {
++                                entry = candidate;
++                                ++indexed;
++                                uint64_t key = 0;
++                                if (entry->read(key) && lookup(cur, nullptr, n_size, &key)) {
++                                    ++skipped;
++                                    skipped_bytes += n_size;
++                                    size_done += n_size;
++                                    continue;
++                                }
++                            }
++                        }
++                    }
++#endif
+                     if (use_slot && slot.done.valid()) {
+                         slot.done.get();
+                     }
+@@ -2044,7 +2141,14 @@ bool llama_model_loader::load_all_data(
+                     const uint8_t * data = read_dst + pad;
+                     if (use_slot && overlap) {
+                         try {
+-                            slot.done = std::async(std::launch::async, [cur, data, n_size] {
++                            slot.done = std::async(std::launch::async, [=] {
++#if defined(_WIN32) && defined(_MSC_VER)
++                                uint64_t key = 0;
++                                if (entry && lookup(cur, data, n_size, &key)) {
++                                    if (!entry->save(key)) LLAMA_LOG_WARN("Strix: index record not saved\n");
++                                    return;
++                                }
++#endif
+                                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                             });
+                             ++submitted;
+@@ -2071,6 +2175,11 @@ bool llama_model_loader::load_all_data(
+     }
+ 
+     drain();
++#if defined(_WIN32) && defined(_MSC_VER)
++    if (index_dir && *index_dir && (indexed || submitted)) {
++        LLAMA_LOG_INFO("Strix index: %zu/%zu hits, %zu bytes skipped\n", skipped, indexed, skipped_bytes);
++    }
++#endif
+     if (submitted) {
+         LLAMA_LOG_INFO("Strix RPC pipeline: %zu weights, %zu slots\n", submitted, slots.size());
+     }
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db739..017a54a 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -11,6 +11,7 @@
+ 
+ #include <cstddef>
+ #include <cstring>
++#include <future>
+ #include <map>
+ #include <set>
+ #include <stdexcept>
+@@ -263,6 +264,11 @@ struct llama_model_loader {
+     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
+ 
+     // Returns false if cancelled by progress_callback
++    // Loader thread owns this set, populated only after joining the peer task.
++    using peer_hits = std::set<ggml_tensor *>;
++    peer_hits prefetched;
++    std::future<peer_hits> start_peer_reads(ggml_context * ctx);
++
+     bool load_all_data(
+             struct ggml_context * ctx,
+             std::vector<ggml_backend_buffer_t> & bufs,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..1a5a421 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2147,8 +2147,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         });
+     }
+ 
++    // Only probe the peer cache in parallel. No worker moves a file cursor,
++    // touches local tensors or reports progress. Join before entering the
++    // peer context, including on early return via the future destructor.
++    std::future<llama_model_loader::peer_hits> pending_peer;
++    ggml_context * peer_ctx = nullptr;
++    for (const auto & item : ctx_bufs) {
++        if (!item.second.empty() && strncmp(ggml_backend_buffer_name(item.second.front()), "RPC", 3) == 0) {
++            peer_ctx = item.first;
++            pending_peer = ml.start_peer_reads(peer_ctx);
++            break;
++        }
++    }
++
+     // load tensor data
+     for (auto & [ctx, bufs] : ctx_bufs) {
++        if (ctx == peer_ctx && pending_peer.valid()) {
++            auto wait_start = ggml_time_us();
++            ml.prefetched = pending_peer.get();
++            LLAMA_LOG_INFO("Strix prefetch: %zu hits, %.2f ms join wait\n",
++                           ml.prefetched.size(), (ggml_time_us() - wait_start) / 1000.0);
++        }
+         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+             return false;
+         }
+diff --git a/src/strix-index.h b/src/strix-index.h
+new file mode 100644
+index 0000000..dc67cba
+--- /dev/null
++++ b/src/strix-index.h
+@@ -0,0 +1,95 @@
++#pragma once
++// Optional local index for trusted, immutable GGUF files on Windows NTFS.
++// Keep the directory private. The digest detects damage, not a malicious writer.
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <winioctl.h>
++#include <bcrypt.h>
++#include <io.h>
++#include <array>
++#include <memory>
++#include <string>
++#include <cstring>
++#include <cstdint>
++#pragma comment(lib, "bcrypt.lib")
++
++namespace strix {
++struct close_handle {
++    void operator()(HANDLE h) const noexcept { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
++};
++using scoped_handle = std::unique_ptr<void, close_handle>;
++struct index_entry {
++    struct key {
++        uint64_t version, volume, id, created, changed, modified, length, usn, offset, bytes;
++    } identity{};
++    struct record { key stamp; uint64_t hash; unsigned char checksum[32]; };
++    scoped_handle lock;
++    std::wstring path;
++
++    static bool digest(record & r, unsigned char * out) {
++        BCRYPT_ALG_HANDLE alg = nullptr;
++        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
++        auto status = BCryptHash(alg, nullptr, 0, reinterpret_cast<PUCHAR>(&r), offsetof(record, checksum), out, 32);
++        BCryptCloseAlgorithmProvider(alg, 0);
++        return status >= 0;
++    }
++    bool init(int fd, uint64_t offset, uint64_t bytes, const wchar_t * dir) {
++        // Reopen the actual file being read, denying writes/deletes until
++        // either the peer has replied or the worker has finished hashing.
++        HANDLE src = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
++        lock.reset(ReOpenFile(src, GENERIC_READ, FILE_SHARE_READ, 0));
++        if (lock.get() == INVALID_HANDLE_VALUE) return false;
++        BY_HANDLE_FILE_INFORMATION f{};
++        FILE_BASIC_INFO t{};
++        wchar_t fs[32]{};
++        alignas(8) unsigned char raw[4096]{};
++        DWORD got = 0;
++        if (!GetVolumeInformationByHandleW(lock.get(), nullptr, 0, nullptr, nullptr, nullptr, fs, 32) ||
++            wcscmp(fs, L"NTFS") || !GetFileInformationByHandle(lock.get(), &f) ||
++            !GetFileInformationByHandleEx(lock.get(), FileBasicInfo, &t, sizeof(t)) ||
++            !DeviceIoControl(lock.get(), FSCTL_READ_FILE_USN_DATA, nullptr, 0, raw, sizeof(raw), &got, nullptr) ||
++            got < offsetof(USN_RECORD_V2, FileName)) return false;
++        const auto * u = reinterpret_cast<const USN_RECORD_V2 *>(raw);
++        const uint64_t id = (uint64_t(f.nFileIndexHigh) << 32) | f.nFileIndexLow;
++        const uint64_t len = (uint64_t(f.nFileSizeHigh) << 32) | f.nFileSizeLow;
++        if (u->MajorVersion != 2 || u->Usn <= 0 || u->FileReferenceNumber != id ||
++            offset > len || bytes > len - offset) return false;
++        identity = {1, f.dwVolumeSerialNumber, id, uint64_t(t.CreationTime.QuadPart),
++                    uint64_t(t.ChangeTime.QuadPart), uint64_t(t.LastWriteTime.QuadPart),
++                    len, uint64_t(u->Usn), offset, bytes};
++        path = std::wstring(dir) + L"\\v1-" + std::to_wstring(f.dwVolumeSerialNumber) + L"-" +
++               std::to_wstring(id) + L"-" + std::to_wstring(offset) + L".idx";
++        return true;
++    }
++    bool read(uint64_t & hash) const {
++        scoped_handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
++                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
++        record r{};
++        DWORD n = 0;
++        unsigned char sum[32];
++        LARGE_INTEGER length{};
++        if (file.get() == INVALID_HANDLE_VALUE || !GetFileSizeEx(file.get(), &length) ||
++            length.QuadPart != sizeof(r) || !ReadFile(file.get(), &r, sizeof(r), &n, nullptr) ||
++            n != sizeof(r) || memcmp(&identity, &r.stamp, sizeof(identity)) ||
++            !digest(r, sum) || memcmp(sum, r.checksum, sizeof(sum))) return false;
++        hash = r.hash;
++        return true;
++    }
++    bool save(uint64_t hash) const {
++        record r{identity, hash, {}};
++        if (!digest(r, r.checksum)) return false;
++        const auto tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
++                         std::to_wstring(GetCurrentThreadId()) + L".tmp";
++        scoped_handle file(CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
++        if (file.get() == INVALID_HANDLE_VALUE) return false;
++        DWORD n = 0;
++        bool ok = WriteFile(file.get(), &r, sizeof(r), &n, nullptr) && n == sizeof(r);
++        file.reset();
++        if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
++        DeleteFileW(tmp.c_str());
++        return false;
++    }
++};
++} // namespace strix

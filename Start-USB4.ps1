@@ -7,11 +7,16 @@ param(
     [ValidateSet('Layer','Tensor')][string]$Mode='Layer',
     [ValidateSet('PeerFirst','HostFirst')][string]$Placement='PeerFirst',
     [ValidateRange(1,5)][int]$DraftDepth=3,
+    [switch]$DraftOnly,
     [switch]$GateDraft,
     [switch]$StageWeights,
     [switch]$StreamCache,
     [switch]$DirectIO,
     [switch]$Pipeline,
+    [switch]$Index,
+    [switch]$Prefetch,
+    [switch]$ParallelAlloc,
+    [switch]$PairTP,
     [switch]$AutoDraft,
     [string]$Model,
     [string]$Draft,
@@ -20,7 +25,44 @@ param(
     [switch]$Preview
 )
 $ErrorActionPreference='Stop'
+if($PairTP){
+    if($Role -eq 'Single' -or $StreamCache -or $Pipeline -or $StageWeights -or $DirectIO -or $AutoDraft -or $GateDraft){
+        throw 'PairTP requires the dedicated peer or tensor coordinator preset'
+    }
+    if($Role -eq 'Coordinator'){
+        if($Mode -ne 'Tensor' -or !$Draft -or ($PSBoundParameters.ContainsKey('DraftDepth') -and $DraftDepth -ne 5)){
+            throw 'PairTP requires -Mode Tensor and a depth-5 DSpark file via -Draft'
+        }
+        $DraftDepth=5
+    }elseif($Draft){throw 'Supply the draft on the coordinator only'}
+}
+function Invoke-TestExecutable([string]$File,[string[]]$Arguments){
+    $priorValues=@{}
+    try{
+        if($PairTP){
+            $settings=@{STRIX_RPC_GATHER='1';GGML_CUDA_DISABLE_GRAPHS='1'}
+            if($Role -eq 'Coordinator'){
+                $settings+=@{LLAMA_DFLASH_DEV='0';STRIX_TP_ADVANCE='1';STRIX_TP_DUPLEX='1'
+                    STRIX_TP_LEAVES='1';STRIX_TP_POLL='1';STRIX_TP_ROWS42='1';STRIX_TP_BALANCE='1'}
+            }
+            foreach($key in $settings.Keys){
+                $priorValues[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+                [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
+            }
+        }
+        & $File @Arguments
+        if($LASTEXITCODE){throw "$Role exited with $LASTEXITCODE"}
+    }finally{
+        foreach($key in $priorValues.Keys){
+            [Environment]::SetEnvironmentVariable($key,$priorValues[$key],'Process')
+        }
+    }
+}
 if($Pipeline -and !$DirectIO){throw 'Pipeline requires -DirectIO on the Layer coordinator'}
+if($Index -and !$Pipeline){throw 'Index requires -Pipeline'}
+if($Prefetch -and !$Index){throw 'Prefetch requires -Index'}
+if($ParallelAlloc -and !$Prefetch){throw 'ParallelAlloc requires -Prefetch'}
+if($DraftOnly -and (!$Draft -or !$Pipeline)){throw 'DraftOnly requires -Draft and -Pipeline'}
 if($AutoDraft -and (!$Draft -or $Role -ne 'Coordinator' -or $Mode -ne 'Layer')){
     throw 'AutoDraft requires a Layer coordinator and -Draft'
 }
@@ -76,8 +118,7 @@ if($Role -eq 'Peer'){
         $env:STRIX_STREAM_CACHE=if($StreamCache){'1'}else{'0'}
         New-NetFirewallRule -Name $rule -DisplayName $rule -LocalAddress $local -RemoteAddress $remote -InterfaceAlias $link.alias -Direction Inbound -Action Allow -Protocol TCP -LocalPort $RpcPort -Program $exe | Out-Null
         Write-Host "Temporary firewall rule $rule"
-        & $exe -H $local -p $RpcPort -d ROCm0 -c
-        if($LASTEXITCODE){throw "RPC exited with $LASTEXITCODE"}
+        Invoke-TestExecutable $exe @('-H',$local,'-p',"$RpcPort",'-d','ROCm0','-c')
     } finally {
         $env:STRIX_STREAM_CACHE=$priorCache
         Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
@@ -106,11 +147,12 @@ if($Role -eq 'Peer'){
                 $options+=@('-lm','mmap','-lzm','auto','-fa','auto')
             }
         }else{
-            $options+=@('-dev','ROCm0,RPC0','-sm','tensor','-ts','1,1','-ctk','f16','-ctv','f16','-lm','none','-lzm','on','-fa','on')
+            $loadMode=if($PairTP){'dio'}else{'none'}
+            $options+=@('-dev','ROCm0,RPC0','-sm','tensor','-ts','1,1','-ctk','f16','-ctv','f16','-lm',$loadMode,'-lzm','on','-fa','on')
         }
     }
     if($Draft){
-        if($Pipeline -and $Placement -eq 'PeerFirst' -and $DraftDepth -eq 3 -and !$AutoDraft){
+        if($Pipeline -and $Placement -eq 'PeerFirst' -and $DraftDepth -eq 3 -and !$AutoDraft -and !$DraftOnly){
             $options+=@('--spec-type','ngram-map-k,draft-dspark',
                         '--spec-ngram-map-k-size-n','5','--spec-ngram-map-k-size-m','3')
         }else{
@@ -120,18 +162,30 @@ if($Role -eq 'Peer'){
         if(!$AutoDraft){$options+=@('-devd','ROCm0')}
         $options+=@('-ngld','99','--spec-draft-n-max',"$DraftDepth")
         if($GateDraft){$options+=@('--spec-draft-p-min','0.5')}
+        if($PairTP){$options+=@('--spec-draft-p-min','0')}
     }
     if($Preview){return $options}
     if($Check){Write-Host "$Role command checked";return}
     $prior=$env:STRIX_STAGE_WEIGHTS
     $priorPipeline=$env:STRIX_RPC_PIPELINE
+    $priorIndex=$env:STRIX_RPC_INDEX
+    $priorPrefetch=$env:STRIX_RPC_PREFETCH
+    $priorAlloc=$env:STRIX_RPC_ALLOC
     try {
+        $env:STRIX_RPC_INDEX=if($Index){
+            $path=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'StrixIndexV1'
+            [IO.Directory]::CreateDirectory($path).FullName
+        }else{$null}
+        $env:STRIX_RPC_PREFETCH=if($Prefetch){'1'}else{'0'}
+        $env:STRIX_RPC_ALLOC=if($ParallelAlloc){'1'}else{'0'}
         $env:STRIX_RPC_PIPELINE=if($Pipeline){'1'}else{'0'}
         $env:STRIX_STAGE_WEIGHTS=if($StageWeights){'1'}else{'0'}
-        & $exe @options
-        if($LASTEXITCODE){throw "Server exited with $LASTEXITCODE"}
+        Invoke-TestExecutable $exe $options
     } finally {
         $env:STRIX_RPC_PIPELINE=$priorPipeline
+        $env:STRIX_RPC_INDEX=$priorIndex
+        $env:STRIX_RPC_PREFETCH=$priorPrefetch
+        $env:STRIX_RPC_ALLOC=$priorAlloc
         $env:STRIX_STAGE_WEIGHTS=$prior
     }
 }

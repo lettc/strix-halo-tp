@@ -2,9 +2,15 @@
 
 [English](README.md) · [部署步骤](GUIDE.md) · [测试细节](RESULTS.md) · [实测数据](results.csv) · [源码补丁](q4-tp-overlap.patch)
 
-两台 Ryzen AI Max+ 395，各 128 GiB 统一内存，Windows 原生 ROCm，单根 USB4 直连，协商速率 20 Gbps。推理使用 llama.cpp b12973，配置上下文 262,144 token。
+两台 Ryzen AI Max+ 395，各 128 GiB 统一内存，Windows 原生 ROCm，单根 USB4 直连。推理使用 llama.cpp b12973，配置上下文 262,144 token。
 
-**推荐单机跑 Qwen4，双机分层跑 DeepSeek。** 我们让副机先算前半段，主机负责后半段和 DSpark 草稿模型。DeepSeek 同一道报价题的生成速度从 15.68 提到 20.50 token/s，算上输入处理，首次回答用时从 3.83 降至 3.76 秒。详见[分层测试](RESULTS.md#deepseek-layer-sweep)、[逐题数据](layer-runs.csv)和[代码测试](RESULTS.md#coding)。
+**Qwen4 推荐单机。DeepSeek 长时间运行可试双机 TP，频繁重启可用带索引的分层模式。**
+
+DeepSeek V4.1 Flash 1214 在同一组 Python 和 SQL 题上，双机 TP 加五步 DSpark 约 **36 token/s**，早期双机分层加三步 DSpark 为 **27.46 token/s**。两组都保留 6 个路由专家，答案一致。草稿深度和执行设置也有变化。TP 加载阶段发送了约 81.5 GB，启动慢于下方的分层方案。
+
+[双机 TP 构建和启动](GUIDE.md#deepseek-tensor-parallelism-with-dspark) · [详细对比](TP.md) · [逐题计时](tp-coding.csv) · [TP 补丁](tp-dspark.patch)
+
+采用分层时，副机先算前半段，主机负责后半段和 DSpark 草稿模型。DeepSeek 同一道报价题的生成速度从 15.68 提到 20.50 token/s，算上输入处理，首次回答用时从 3.83 降至 3.76 秒。详见[分层测试](RESULTS.md#deepseek-layer-sweep)、[逐题数据](layer-runs.csv)和[代码测试](RESULTS.md#coding)。
 
 ## 代码编辑实测
 
@@ -13,6 +19,10 @@
 在[变量改名题](coding/rename.txt)上，生成速度从 **29.04 提到 31.20 token/s**，包含输入处理的用时从 7.90 秒降到 7.48 秒。十次请求的回答逐题一致，总耗时从 79.90 秒降到 79.40 秒，缩短约 **0.6%**。每种配置只跑一轮，不能据此认定所有任务都会提速。[逐题数据](coding/lookup.csv) · [测试条件](RESULTS.md#prompt-lookup)
 
 ## 新版双机启动
+
+在索引和预取基础上，增加 `-ParallelAlloc` 后两台机器同时分配模型内存。新版首次启动 **43.00 秒**，第二次 **38.32 秒**，分配阶段两次都节省约 5 秒。副机已就绪，计时从启动主机进程到健康检查通过。第一轮九题答案与对照一致，第二轮仅验证算术和报价。[并行分配实测](RESULTS.md#overlapping-memory-allocation)
+
+主机建立本地索引后，重启时命中 **122/122** 个大权重，跳过约 71.16 GB 的主机重复读取，同时让副机从自己的缓存加载。首建索引用了 74.57 秒，第二次启动并行预取用了 **41.94 秒**。这组测试重启了两个进程，未重启 Windows。使用独立测试目录，主机需要同时更换两份 DLL。详见[构建和回退](GUIDE.md#coordinator-index)与[测试条件](RESULTS.md#indexed-peer-prefetch)。
 
 副机缓存命中时，同一份主机 DLL 关闭并行需要 **187.33 秒**，开启后两次分别为 **72.92 秒和 72.94 秒**，等待时间缩短约 61%。计时从主机进程启动到健康检查通过，副机 RPC 服务已就绪。首次加载、换分层位置或重启电脑后可能更慢。生成速度变化很小。
 
@@ -23,6 +33,7 @@
 | 原版直接读盘 | 并行分块读取 | 187.19 秒 | 512.46 MB |
 | 新版直接读盘，关闭并行 | 并行分块读取 | 187.33 秒 | 512.46 MB |
 | 新版直接读盘，开启并行 | 并行分块读取 | **约 73 秒** | 512.46 MB |
+| 本地索引命中并行预取 | 并行分块读取 | **41.94 秒** | 512.46 MB |
 
 副机使用 `-Variant PeerStream` 构建的 `ggml-rpc.dll`，启动加 `-StreamCache`。主机使用 `-Variant Pipeline` 构建的 `llama.dll`，启动加 `-DirectIO -Pipeline`。主机从文件顺序读取权重，最多让五个工作线程同时计算不同权重的原有缓存键。副机已有的缓存可以继续使用。只在主机有充足内存时使用，五个临时缓冲区合计最多占 7.5 GiB。去掉 `-Pipeline` 就能用同一份 DLL 恢复串行加载。[并行实验](RESULTS.md#coordinator-pipeline) · [逐题记录](pipeline-runs.csv) · [早期测试](RESULTS.md#faster-cached-starts)
 

@@ -4,6 +4,16 @@
 
 [中文说明](README.zh-CN.md) · [Reproduction guide](GUIDE.md) · [Measurements](RESULTS.md) · [CSV](results.csv) · [Patch](q4-tp-overlap.patch)
 
+## DeepSeek on two 395s
+
+The [TP + DSpark preset](GUIDE.md#deepseek-tensor-parallelism-with-dspark) decoded the same Python and SQL answers at **about 36 tokens/s** versus **27.46 tokens/s** for our earlier two-machine layer run. Both used all six routed experts. The draft depth and execution settings also changed. Loading TP sent about 81.5 GB before the first request. For frequent restarts, try the indexed layer configuration below.
+
+[Comparison and timing breakdown](TP.md) · [Per-request data](tp-coding.csv) · [TP patch](tp-dspark.patch)
+
+With [parallel allocation](RESULTS.md#overlapping-memory-allocation), the indexed build reached readiness in **43.00 s and 38.32 s** on two warm-cache starts. Use `-DirectIO -Pipeline -DraftOnly -Index -Prefetch -ParallelAlloc` on the [Index build](GUIDE.md#coordinator-index) to repeat the trial.
+
+The [indexed coordinator](GUIDE.md#coordinator-index) skipped 71.16 GB of repeated reads on a warm restart. A first run populated the index in 74.57 s to ready. The next run took **41.94 s** with 122 hits and concurrent peer prefetch. [Test conditions](RESULTS.md#indexed-peer-prefetch)
+
 **DeepSeek cached start on Windows** — The [coordinator pipeline](GUIDE.md#coordinator-pipeline) cut time to ready from **187 s to 73 s** with the same rebuilt DLL, 256K context and a populated RPC disk cache. The two enabled trials took 72.92 and 72.94 seconds. This change targets startup. After loading, generation rates were similar. [Matched comparison](RESULTS.md#coordinator-pipeline) · [Per-request CSV](pipeline-runs.csv) · [Earlier loader tests](RESULTS.md#faster-cached-starts)
 
 **DSpark on vs off** — With depth 3 the same Python and SQL answers took **14.40 s combined**, down from 27.02 s with the drafter disabled. Both passed all fixtures. The nine-request mix took 73.74 s vs 103.30 s, with some variation in prose length.

@@ -1,0 +1,429 @@
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1701,7 +1701,24 @@
+                     continue;
+                 }
+                 const size_t simple_offset = i_start * chunk_size_j;
+-                ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
++                const int64_t rows395=i_stop-i_start;
++                const bool pack395=rows395>=1024 && chunk_size_j <= 65536 &&
++                    chunk_size_j*rows395 >= (1u<<20) && j==0 &&
++                    !strncmp(ggml_backend_buffer_name(simple_tensor->buffer), "ROCm", 4);
++                if (pack395) {
++                    const size_t step=std::min<size_t>(rows395,(32u<<20)/chunk_size_j);
++                    std::vector<uint8_t> packed(step*chunk_size_j);
++                    for(size_t start=0;start<(size_t)rows395;start+=step) {
++                        const size_t count=std::min(step,(size_t)rows395-start);
++                        for(size_t k=0;k<count;++k){
++                            std::memcpy(packed.data()+k*chunk_size_j,
++                                (const char*)data+offset_j+(start+k)*chunk_size_full,chunk_size_j);
++                        }
++                        ggml_backend_tensor_set(simple_tensor,packed.data(),simple_offset+start*chunk_size_j,count*chunk_size_j);
++                    }
++                } else {
++                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, rows395, chunk_size_j, chunk_size_full);
++                }
+                 offset_j += chunk_size_j;
+             }
+             GGML_ASSERT(offset_j == chunk_size_full);
+@@ -2004,6 +2021,8 @@
+         int           offset      = 0; // Node offset vs. original graph
+ 
+         std::vector<ggml_cgraph *> cgraphs_aux;
++        // This graph owns the descriptors until its next rebuild. No new GPU allocations.
++        std::vector<ggml_tensor> expert_rows;
+     };
+     struct backend_config {
+         ggml_backend_t backend;
+@@ -2532,6 +2551,71 @@
+                     const size_t hash_pos_ij = ggml_hash_insert(&cgraph_ij->visited_hash_set, node_ij);
+                     cgraph_ij->use_counts[hash_pos_ij] = cgraph->use_counts[hash_pos_orig];
+                 }
++                // Six-position expert batches exceed the RDNA3 MMVQ dispatch limit
++                // for several IQ formats. Split only independent positions, never experts.
++                // Keep the final node intact: the subsequent all-reduce refers to it.
++                if (std::getenv("STRIX_TP_ROWS42") && n_backends == 2 &&
++                        cgraph_ij->n_nodes < 256 && cgraph_ij->size > 2*cgraph_ij->n_nodes + 1) {
++                    auto & slices = bcj.cgraphs[i_graph].expert_rows;
++                    slices.clear();
++                    const auto eligible = [](const ggml_tensor * t) {
++                        if (t->op != GGML_OP_MUL_MAT_ID || !(t->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++                            !t->src[0] || !t->src[1] || !t->src[2] || t->src[3] || t->src[0]->ne[2] < 32 ||
++                            !ggml_is_quantized(t->src[0]->type) || t->ne[2] != 6 || t->ne[3] != 1 ||
++                            t->src[1]->ne[2] != 6 || t->src[1]->ne[3] != 1 || t->src[2]->ne[1] != 6 ||
++                            t->src[2]->ne[2] != 1 || t->src[2]->ne[3] != 1) {
++                            return false;
++                        }
++                        return t->data && t->buffer && t->src[1]->data && t->src[1]->buffer &&
++                               t->src[2]->data && t->src[2]->buffer && !t->view_src && ggml_is_contiguous(t);
++                    };
++                    int count = 0;
++                    for (int k = 0; k + 1 < cgraph_ij->n_nodes; ++k) {
++                        if (eligible(cgraph_ij->nodes[k])) ++count;
++                    }
++                    if (count > 0) {
++                        // Reserve before taking pointers. Two groups, each with an output,
++                        // an activation view and an ID view. The weights stay unchanged.
++                        slices.reserve(6*count);
++                        auto slice = [&](const ggml_tensor * from, int dim, int first, bool input) {
++                            slices.push_back(*from);
++                            auto * v = &slices.back();
++                            v->ne[dim] = first == 0 ? 4 : 2;
++                            v->data = (char *) from->data + first*from->nb[dim];
++                            v->view_src = nullptr;
++                            v->view_offs = 0;
++                            if (input) {
++                                v->op = GGML_OP_NONE;
++                                std::memset(v->src, 0, sizeof(v->src));
++                                std::memset(v->op_params, 0, sizeof(v->op_params));
++                                v->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
++                            }
++                            GGML_ASSERT(first*from->nb[dim] + ggml_nbytes(v) <= ggml_nbytes(from));
++                            return v;
++                        };
++                        std::vector<ggml_tensor *> execution;
++                        execution.reserve(cgraph_ij->n_nodes + count);
++                        for (int k = 0; k < cgraph_ij->n_nodes; ++k) {
++                            auto * t = cgraph_ij->nodes[k];
++                            if (k + 1 == cgraph_ij->n_nodes || !eligible(t)) {
++                                execution.push_back(t);
++                                continue;
++                            }
++                            for (int first : {0, 4}) {
++                                auto * dst = slice(t, 2, first, false);
++                                dst->src[1] = slice(t->src[1], 2, first, true);
++                                dst->src[2] = slice(t->src[2], 1, first, true);
++                                const auto pos = ggml_hash_insert(&cgraph_ij->visited_hash_set, dst);
++                                GGML_ASSERT(pos != GGML_HASHSET_FULL && pos != GGML_HASHSET_ALREADY_EXISTS);
++                                cgraph_ij->use_counts[pos] = 2; // prevent fusion across partial writes
++                                execution.push_back(dst);
++                            }
++                        }
++                        GGML_ASSERT(slices.size() == (size_t) (6*count));
++                        cgraph_ij->n_nodes = (int) execution.size();
++                        std::copy(execution.begin(), execution.end(), cgraph_ij->nodes);
++                    }
++                }
+                 cgraph_ij->uid = ggml_graph_next_uid();
+             }
+         }
+@@ -2577,6 +2661,8 @@
+         return dev && std::strncmp(ggml_backend_dev_name(dev), prefix, std::strlen(prefix)) == 0;
+     };
+     const bool overlap = n_backends == 2 && !backend_ctx->comm_ctx && named(0, "ROCm") && named(1, "RPC");
++    const bool advance395=overlap && std::getenv("STRIX_TP_ADVANCE")!=nullptr;
++    bool sent395=false;
+     std::vector<uint8_t> incoming, outgoing;
+     // Preferentially use backend-specific allreduce_tensor_async (e.g. NCCL for CUDA), use a generic fallback if unavailable:
+     auto allreduce_fallback = [&](size_t i) -> ggml_status {
+@@ -2625,7 +2711,7 @@
+             ggml_backend_tensor_get_async(far_cfg.backend, remote, incoming.data(), 0, bytes);
+             ggml_backend_synchronize(near_cfg.backend);
+             ggml_backend_tensor_get(local, outgoing.data(), 0, bytes);
+-            ggml_backend_synchronize(far_cfg.backend);
++            if (!advance395) { ggml_backend_synchronize(far_cfg.backend); }
+         }
+         auto push_data = [&](const size_t j_src, const size_t j_dst, const size_t i_buf) {
+             assert(step_cgraphs[j_dst] == nullptr);
+@@ -2646,6 +2732,9 @@
+                 // b12973 RPC copies the caller bytes before queuing the send.
+                 ggml_backend_tensor_set_async(bcj_dst.backend, node_tmp, outgoing.data(), 0, outgoing.size());
+             } else {
++                if(advance395) {
++                    ggml_backend_synchronize(bcj_src.backend);
++                }
+                 ggml_backend_tensor_set(node_tmp, incoming.data(), 0, incoming.size());
+             }
+ 
+@@ -2692,6 +2781,16 @@
+                     continue;
+                 }
+                 push_data(j, j_other, i_buf);
++                if(advance395 && j_other==1) {
++                    // Remote reads are ordered before SET, SUM and the next remote graph.
++                    // The local destination is not consumed until the dispatcher fence.
++                    auto & far=backend_ctx->backend_configs[1];
++                    auto rc=ggml_backend_graph_compute_async(far.backend,step_cgraphs[1]);
++                    if(rc==GGML_STATUS_SUCCESS) rc=ggml_backend_graph_compute_async(far.backend,far.cgraphs[i+1].cgraph_main);
++                    if(rc!=GGML_STATUS_SUCCESS){ggml_backend_synchronize(far.backend);return rc;}
++                    step_cgraphs[1]=nullptr;
++                    sent395=true;
++                }
+             }
+ 
+             for (size_t j = 0; j < 2*offset_j_max; j++) {
+@@ -2725,6 +2824,7 @@
+     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+         for (size_t step = 0; step < n_backends; step++) {
+             const size_t j = overlap ? 1 - step : step;
++            if(j==1 && sent395){sent395=false;continue;}
+             auto & bcj = backend_ctx->backend_configs[j];
+             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+             if (status != GGML_STATUS_SUCCESS) {
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -692,6 +692,7 @@
+         const void                  * payload      = nullptr;
+         size_t                        payload_size = 0;
+         std::promise<void>            completion;
++        bool async395=false;
+     };
+     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
+     using rpc_msg_queue = message_queue<rpc_msg_ptr>;
+@@ -740,6 +741,7 @@
+     msg->input_size = input_size;
+     msg->output = output;
+     msg->output_size = output_size;
++    msg->async395=true;
+     GGML_ASSERT(queue.push(msg));
+ }
+ 
+@@ -773,12 +775,25 @@
+     GGML_ASSERT(queue.push(ev->msg));
+ }
+ 
++// Bounded polling only during an active TP exchange. Fall back to blocking.
++static void tp_wait395(std::future<void> & f) {
++    static const bool spin=std::getenv("STRIX_TP_POLL")!=nullptr;
++    if(spin){
++        const auto end=std::chrono::steady_clock::now()+std::chrono::microseconds(400);
++        do {
++            if(f.wait_for(std::chrono::seconds(0))==std::future_status::ready) return;
++            for(int i=0;i<16;++i)rpc_cpu_relax();
++        }while(std::chrono::steady_clock::now()<end);
++    }
++    f.wait();
++}
++
+ void rpc_dispatcher::synchronize() {
+     // to ensure all messages are processed, submit dummy message and wait for it to complete
+     auto msg = std::make_shared<rpc_msg>();
+     msg->cmd = RPC_CMD_NONE;
+     GGML_ASSERT(queue.push(msg));
+-    msg->completion.get_future().wait();
++    auto done395=msg->completion.get_future(); tp_wait395(done395);
+ }
+ 
+ void rpc_dispatcher::busy_spin_acquire() {
+@@ -818,12 +833,30 @@
+ }
+ 
+ void rpc_dispatcher::work() {
++    const bool duplex395 = std::getenv("STRIX_TP_DUPLEX") && !std::strcmp(sock->transport_name(),"TCP");
++    rpc_msg_queue receives395;
++    std::thread reader395;
++    std::future<void> pending395;
++    if (duplex395) {
++        reader395=std::thread([channel=sock,&receives395](){
++            rpc_msg_ptr m;
++            while(receives395.pop(&m)){
++                uint64_t bytes=0;
++                RPC_STATUS_ASSERT(channel->recv_data(&bytes,sizeof(bytes)));
++                RPC_STATUS_ASSERT(bytes==m->output_size);
++                RPC_STATUS_ASSERT(channel->recv_data(m->output,m->output_size));
++                m->completion.set_value();
++            }
++        });
++    }
++    const bool poll395 = duplex395 && std::getenv("STRIX_TP_POLL");
+     auto last_cmd = std::chrono::steady_clock::now();
+     while (running) {
+         rpc_msg_ptr msg_ptr;
+         // spin only while commands keep coming, so an idle dispatcher does not keep a core busy
+-        const bool spin = busy_spin_users.load(std::memory_order_relaxed) != 0 &&
+-                          std::chrono::steady_clock::now() - last_cmd < RPC_BUSY_SPIN_IDLE_TIME;
++        const bool spin = (poll395 && std::chrono::steady_clock::now()-last_cmd<std::chrono::milliseconds(3)) ||
++                          (busy_spin_users.load(std::memory_order_relaxed) != 0 &&
++                          std::chrono::steady_clock::now() - last_cmd < RPC_BUSY_SPIN_IDLE_TIME);
+         if (spin) {
+             if (!queue.try_pop(&msg_ptr)) {
+                 rpc_cpu_relax();
+@@ -831,6 +864,16 @@
+             }
+         } else if (!queue.pop(&msg_ptr)) {
+             break;
++        }
++        // At most one TCP reply may be in flight. Let ordered payloads pass it.
++        if(pending395.valid() && msg_ptr->cmd!=RPC_CMD_SET_TENSOR && msg_ptr->cmd!=RPC_CMD_GRAPH_RECOMPUTE &&
++            msg_ptr->cmd!=RPC_CMD_GRAPH_COMPUTE) {tp_wait395(pending395);pending395.get();}
++        if(duplex395 && msg_ptr->async395 && msg_ptr->cmd==RPC_CMD_GET_TENSOR && msg_ptr->output_size<=524288){
++            RPC_STATUS_ASSERT(send_rpc_cmd(sock,msg_ptr->cmd,msg_ptr->input.get(),msg_ptr->input_size));
++            pending395=msg_ptr->completion.get_future();
++            GGML_ASSERT(receives395.push(msg_ptr));
++            last_cmd=std::chrono::steady_clock::now();
++            continue;
+         }
+         if (msg_ptr->cmd != RPC_CMD_NONE) {
+             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
+@@ -854,15 +897,18 @@
+         msg_ptr->completion.set_value();
+         last_cmd = std::chrono::steady_clock::now();
+     }
++    if(pending395.valid())pending395.get();
++    receives395.interrupt();
++    if(reader395.joinable())reader395.join();
+ }
+ 
+ rpc_dispatcher::~rpc_dispatcher() {
+     running = false;
+     queue.interrupt();
+-    sock = nullptr;
+     if (thread.joinable()) {
+         thread.join();
+     }
++    sock = nullptr;
+ }
+ 
+ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoint) {
+@@ -1038,13 +1084,38 @@
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, n_copies: %zu, stride: %zu\n", __func__,
+              rpc_log_format_tensor(tensor).c_str(), offset, rpc_log_format_size(size).c_str(), n_copies, stride_tensor);
+-    // | rpc_msg_tensor_2d_req | data (size * n_copies bytes) |
+-    rpc_writer writer(sizeof(rpc_msg_tensor_2d_req) + size*n_copies);
+-    writer.write(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset, size, n_copies, stride_tensor });
+-    for (size_t i = 0; i < n_copies; i++) {
+-        writer.write_bytes((const char *) data + i*stride_data, size);
+-    }
+-    ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D, writer.data(), writer.size(), nullptr, 0, nullptr, 0);
++    // Keep the weight shard bounded on both ends. Original 2D writes bypass
++    // the weight cache, so their contiguous form also uses cache_flag = 0.
++    constexpr size_t frame_limit = 32u << 20;
++    if (size == 0 || n_copies == 0) return;
++    const size_t rows = std::max<size_t>(1, frame_limit/size);
++    const auto wire = serialize_tensor(tensor);
++    const bool flat = stride_tensor == size && size*n_copies >= (1u<<20);
++    std::vector<uint8_t> packed;
++    if (flat && stride_data != size) packed.resize(size*std::min(rows,n_copies));
++    for (size_t first = 0; first < n_copies; ) {
++        const size_t count = std::min(rows, n_copies-first);
++        const size_t at = offset + first*stride_tensor;
++        const auto * begin = (const uint8_t *)data + first*stride_data;
++        if (flat) {
++            if (stride_data != size) {
++                for (size_t i=0; i<count; ++i) {
++                    std::memcpy(packed.data()+i*size,begin+i*stride_data,size);
++                }
++                begin = packed.data();
++            }
++            auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{wire,0,at});
++            ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), begin, size*count, nullptr, 0);
++        } else {
++            rpc_writer writer(sizeof(rpc_msg_tensor_2d_req) + size*count);
++            writer.write(rpc_msg_tensor_2d_req{wire,at,size,count,stride_tensor});
++            for (size_t i=0; i<count; ++i) {
++                writer.write_bytes(begin+i*stride_data,size);
++            }
++            ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D,writer.data(),writer.size(),nullptr,0,nullptr,0);
++        }
++        first += count;
++    }
+ }
+ 
+ static void ggml_backend_rpc_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
+@@ -1292,33 +1363,57 @@
+ }
+ 
+ // adds the tensor after its sources and view_src, so that the server can build the graph in one pass
+-static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
+-    if (tensor == nullptr) {
+-        return;
+-    }
+-    if (visited.find(tensor) != visited.end()) {
+-        return;
+-    }
++static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited, const std::unordered_set<ggml_tensor*> * scheduled) {
++    if(!tensor || visited.count(tensor))return;
++    struct step395 { ggml_tensor * t; int next; };
++    std::vector<step395> stack;
+     visited.insert(tensor);
+-    for (int i = 0; i < GGML_MAX_SRC; i++) {
+-        add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited);
+-    }
+-    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited);
+-    rpc_tensor result = serialize_tensor(tensor, dispatcher);
+-    const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
+-    if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
+-        result.use_count = cgraph->use_counts[hash_pos];
+-    }
+-    tensors.push_back(result);
++    stack.push_back({tensor,0});
++    while(!stack.empty()){
++        auto & step=stack.back();
++        auto * t=step.t;
++        // Only an already resident, non-view, external input is a leaf.
++        // Keep every scheduled op, all views and all support probes intact.
++        if(scheduled && step.next==0 && t->op!=GGML_OP_NONE && !t->view_src && t->data &&
++            t->buffer && !scheduled->count(t)) {
++            auto wire=serialize_tensor(t,dispatcher);
++            if(wire.buffer && wire.data) {
++                wire.op=GGML_OP_NONE;
++                wire.flags &= ~GGML_TENSOR_FLAG_COMPUTE;
++                std::memset(wire.src,0,sizeof(wire.src));
++                std::memset(wire.op_params,0,sizeof(wire.op_params));
++                const auto pos=ggml_hash_find(&cgraph->visited_hash_set,t);
++                if(pos!=GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used,pos))
++                    wire.use_count=cgraph->use_counts[pos];
++                tensors.push_back(wire);
++                stack.pop_back();
++                continue;
++            }
++        }
++        if(step.next<=GGML_MAX_SRC){
++            int idx=step.next++;
++            auto * child=idx<GGML_MAX_SRC?t->src[idx]:t->view_src;
++            if(child && visited.insert(child).second)stack.push_back({child,0});
++        }else{
++            auto result=serialize_tensor(t,dispatcher);
++            const auto pos=ggml_hash_find(&cgraph->visited_hash_set,t);
++            if(pos!=GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used,pos))
++                result.use_count=cgraph->use_counts[pos];
++            tensors.push_back(result);
++            stack.pop_back();
++        }
++    }
+ }
+ 
+ // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
+-static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
++static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, bool trim=false) {
++    std::unordered_set<ggml_tensor*> scheduled;
++    if(trim)scheduled.insert(cgraph->nodes,cgraph->nodes+cgraph->n_nodes);
+     const uint32_t n_nodes = cgraph->n_nodes;
+     std::vector<rpc_tensor> tensors;
+     std::unordered_set<ggml_tensor*> visited;
+     for (uint32_t i = 0; i < n_nodes; i++) {
+-        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
++        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited, trim?&scheduled:nullptr);
+     }
+     const uint32_t n_tensors = tensors.size();
+     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
+@@ -1348,7 +1443,7 @@
+             }
+             device_graph_uids.insert(cgraph->uid);
+         }
+-        rpc_writer writer = serialize_graph(device, cgraph, this);
++        rpc_writer writer = serialize_graph(device, cgraph, this, cgraph->uid && std::getenv("STRIX_TP_LEAVES"));
+         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
+         send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
+     }
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1078,6 +1078,17 @@
+             for (; j < ud->n_devices - 1; j++) {
+                 int64_t high = tensor_split_scan.back() == 0.0f ?
+                     ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
++                // The routed 2304-wide expert falls on 1024/1280 after block alignment.
++                // Give that layer's smaller routed side more of the shared expert.
++                if (std::getenv("STRIX_TP_BALANCE") && ud->model->arch == LLM_ARCH_DEEPSEEK41 &&
++                        ud->n_devices == 2 && ne_s == 2304 && segments.size() == 1 &&
++                        (std::regex_match(tensor_name,pattern_ffn_gate_shexp_weight) ||
++                         std::regex_match(tensor_name,pattern_ffn_up_shexp_weight) ||
++                         std::regex_match(tensor_name,pattern_ffn_down_shexp_weight))) {
++                    if (j == 0 && g_s > 0 && 1536%g_s == 0 && 768%g_s == 0) {
++                        high = 1536;
++                    }
++                }
+                 if (high % g_s != 0) {
+                     high -= high % g_s;
+                 }

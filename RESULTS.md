@@ -1,10 +1,31 @@
 # Measurements and caveats
 
-[Overview](README.md) · [Raw numeric summary](results.csv) · [Test prompts](Benchmark.ps1)
+[TP coding and benchmark data](TP.md) · [Overview](README.md) · [Test prompts](Benchmark.ps1)
+
+## Overlapping memory allocation
+
+The coordinator can start allocating the peer's weight buffer before allocating its local GPU buffer. The [allocation patch](rpc-alloc.patch) uses a future to own the result until the loader reaches the RPC context. Tested with `-DirectIO -Pipeline -DraftOnly -Index -Prefetch -ParallelAlloc` and the original streaming peer.
+
+From the first weight-loading message to the local buffer size report, serial allocation took 12.30 s and parallel allocation took 7.36 s. Joining the peer worker took 0.04 ms. The first parallel launch reached readiness in 43.00 s. Both runs used a warm index and different builds, so startup times include build and launch variance. The [nine requests](allocation.csv) took 75.20 s after startup on the parallel build and matched the control after trimming whitespace. Startup and traffic totals repeat within each trial.
+
+A second process restart with the same clean build reached health readiness in **38.32 s**. The allocation interval was 7.30 s, again with a 0.04 ms join. Both starts reported 122/122 index hits. Only arithmetic and quote checks ran on the repeat. Both passed. This is a warm-cache result measured from coordinator launch, with the peer already listening. It excludes SSH setup, OS boot and starting the RPC listener.
+
+Use a clean build directory. The loader header changed, and reusing stale objects can cause a crash before readiness.
+
+## Indexed peer prefetch
+
+One restart pair with the same [indexed build](GUIDE.md#coordinator-index), warm peer cache, USB4 at MTU 9000, 20/21 peer-first split, 256K configured, DSpark depth 3 on the coordinator, no prompt lookup. Each launch restarted both services and polled health at 300 ms intervals. The OS stayed up.
+
+| Coordinator | Ready (s) | Index hits | Local reads skipped (bytes) | Startup TX (bytes) |
+|---|---:|---:|---:|---:|
+| Build empty index | 74.57 | 0/122 | 0 | 512466351 |
+| Reuse index and prefetch | 41.94 | 122/122 | 71161446400 | 512461635 |
+
+The loader waited 1.10 ms at the join on the second start. The peer still read its local cache. This pair combines reuse and overlap, with one measurement per condition. It does not isolate either effect or measure a cold peer. A separate CPU stress workload started on the peer after readiness during the second request suite. Exclude that suite from sustained generation comparisons.
 
 ## Prompt lookup
 
-We borrowed the idea of trying a context match before the draft model from [Gufo's decode description](https://github.com/gufo-org/gufo/blob/main/docs/internal/models/deepseek-v4.1-flash/ROCM.md#decode). We used llama.cpp b12973's built-in `ngram-map-k,draft-dspark` with a five-token key and at most three proposed tokens per match. DSpark stays on the coordinator at depth 3. Both trials used the same pipeline DLL, streaming peer, 20/21 split, original six routed experts, 256K configured, temperature zero and one 20 Gbit/s USB4 link.
+We borrowed the idea of trying a context match before the draft model from [Gufo's decode description](https://github.com/gufo-org/gufo/blob/main/docs/internal/models/deepseek-v4.1-flash/ROCM.md#decode). We used llama.cpp b12973's built-in `ngram-map-k,draft-dspark` with a five-token key and at most three proposed tokens per match. DSpark stays on the coordinator at depth 3. Both trials used the same pipeline DLL, streaming peer, 20/21 split, original six routed experts, 256K configured, temperature zero and one direct USB4 link.
 
 | Trial | Rename tokens | Rename tok/s | Rename time | Ten requests | Ready |
 |---|---:|---:|---:|---:|---:|
@@ -17,7 +38,7 @@ The original nine prompts were followed by a [fixed code edit](coding/rename.txt
 
 The coordinator still reads the model files when the peer cache is warm. With b12973's synchronous weight setter, a single loader thread would read a tensor, compute its RPC cache key, wait for the peer response and only then read the next tensor. [This coordinator patch](rpc-pipeline.patch) keeps file reads on one thread and uses up to five buffers for independent RPC weight submissions. The existing dispatcher handles network messages. Neither the cache key computation nor the wire protocol changed.
 
-We used the same two Windows 395 machines, 20 Gbit/s USB4 at MTU 9000, 96 GiB graphics allocation per machine, 256K configured, DSpark depth 3 and 20/21 peer-first layers. The coordinator used direct I/O with lazy loading and the peer used the streaming cache reader. We restarted both server processes for each trial. No OS reboot. See the [per-request CSV](pipeline-runs.csv) and [build steps](GUIDE.md#coordinator-pipeline).
+We used the same two Windows 395 machines, USB4 at MTU 9000, 96 GiB graphics allocation per machine, 256K configured, DSpark depth 3 and 20/21 peer-first layers. The coordinator used direct I/O with lazy loading and the peer used the streaming cache reader. We restarted both server processes for each trial. No OS reboot. See the [per-request CSV](pipeline-runs.csv) and [build steps](GUIDE.md#coordinator-pipeline).
 
 The first trial let the stock coordinator place DSpark automatically. It reported 2,671 MiB of draft weights on the local GPU and 4,931 MiB on the peer. This changed cache coverage. Its 5.71 GB of startup traffic and 208.35 s to ready are not controlled comparisons with the subsequent launches. During the nine requests the coordinator sent about 460 MB, compared with about 320 MB when the draft stayed local. The earlier stock run with a local draft in [startup-runs.csv](startup-runs.csv) took 73.74 s for the nine requests versus 76.27 s with automatic placement. This single comparison on b12973 does not establish an optimal placement for other setups.
 
@@ -70,7 +91,7 @@ Per-request timings and truncation flags come from the server logs, rounded to t
 
 ## Test conditions
 
-One pair of Ryzen AI Max+ 395 PCs, each with 128 GiB unified memory and Radeon 8060S, AMD Windows driver 32.0.23027.2005, 96 GiB graphics allocation. One USB4 link negotiated at 20 Gbit/s, IPv4 MTU 9000, TCP. The coordinator used its local ROCm GPU and a single remote ROCm GPU through RPC. The machines swapped roles for the two models because of file placement.
+One pair of Ryzen AI Max+ 395 PCs, each with 128 GiB unified memory and Radeon 8060S, AMD Windows driver 32.0.23027.2005, 96 GiB graphics allocation. One USB4 cable, IPv4 MTU 9000, TCP. The coordinator used its local ROCm GPU and a single remote ROCm GPU through RPC. The machines swapped roles for the two models because of file placement.
 
 Base revision [b12973, 59b716523](https://github.com/ggml-org/llama.cpp/tree/59b716523f1ba73be12a9f0f51eb4c072b7fa523). Earlier TP and staged-loader builds changed ggml-base on the coordinator. The new streaming reader changes ggml-rpc on the peer. TP used equal weights, one slot, 262,144 context, F16 K/V, Flash Attention on, 256 batch and 128 microbatch. Temperature 0, reasoning off. No draft model for Qwen4.
 
