@@ -92,6 +92,19 @@ try {
         }
         if($pair[0].ready_s -ne $pair[1].ready_s -or [double]$pair[0].ready_s -le 0){throw 'Invalid TP startup data'}
     }
+    $cacheRuns=Import-Csv .\tp-cache.csv
+    $reloads=@($cacheRuns | Where-Object trial -like 'release-reload-*')
+    if($cacheRuns.Count -ne 8 -or $reloads.Count -ne 2){throw 'Missing TP cache measurements'}
+    foreach($row in $cacheRuns){
+        $rate=287000 / ([double]$row.python_decode_ms + [double]$row.sql_decode_ms)
+        if($row.match -ne 'yes' -or $row.python_tokens -ne '168' -or $row.sql_tokens -ne '121' -or
+           [math]::Abs($rate-[double]$row.combined_tok_s) -gt 0.00001 -or
+           [double]$row.ready_s -le 0 -or [long]$row.outbound_bytes -le 0 -or
+           [int]$row.hits -lt 0 -or [int]$row.hits -gt [int]$row.eligible){throw 'Invalid TP cache data'}
+    }
+    foreach($row in $reloads){
+        if($row.hits -ne '360' -or $row.eligible -ne $row.hits){throw 'Incomplete TP cache reload'}
+    }
     $allocRuns=Import-Csv .\allocation.csv
     if($allocRuns.Count -ne 18){throw 'Expected two allocation trials'}
     foreach($label in 'serial','parallel'){
@@ -147,6 +160,11 @@ try {
         if(!$hostFirst.Contains('-dev ROCm0,RPC0 -sm layer -ts 55,45')){throw 'host first'}
         if(!$tensor.Contains('-dev ROCm0,RPC0 -sm tensor -ts 1,1') -or !$tensor.Contains('-lm none -lzm on')){throw 'tensor'}
         $fast=(& .\Start-USB4.ps1 @argsForTest -Mode Tensor -PairTP -Draft $fake.FullName) -join ' '
+        $cachePath=Join-Path $tmp.FullName 'unused'
+        $cached=(& .\Start-USB4.ps1 @argsForTest -Mode Tensor -PairTP -Draft $fake.FullName -TPStore -StorePath $cachePath) -join ' '
+        if($cached -ne $fast -or (Test-Path -LiteralPath $cachePath)){throw 'TP cache preview changed arguments or wrote files'}
+        try{& .\Start-USB4.ps1 @argsForTest -TPStore;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'TPStore requires*'){throw}}
+        try{& .\Start-USB4.ps1 @argsForTest -StorePath $cachePath;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'StorePath requires*'){throw}}
         foreach($expected in '-sm tensor -ts 1,1','-lm dio -lzm on','-c 262144','--spec-type draft-dspark','-devd ROCm0','--spec-draft-n-max 5','--spec-draft-p-min 0'){
             if(!$fast.Contains($expected)){throw "PairTP missing $expected"}
         }

@@ -6,7 +6,11 @@
 
 **Qwen4 推荐单机。DeepSeek 长时间运行可试双机 TP，频繁重启可用带索引的分层模式。**
 
-DeepSeek V4.1 Flash 1214 在同一组 Python 和 SQL 题上，双机 TP 加五步 DSpark 约 **36 token/s**，早期双机分层加三步 DSpark 为 **27.46 token/s**。两组都保留 6 个路由专家，答案一致。草稿深度和执行设置也有变化。TP 加载阶段发送了约 81.5 GB，启动慢于下方的分层方案。
+DeepSeek V4.1 Flash 1214 在同一组 Python 和 SQL 题上，双机 TP 加五步 DSpark 约 **36 token/s**，早期双机分层加三步 DSpark 为 **27.46 token/s**。两组都保留 6 个路由专家，答案一致。草稿深度和执行设置也有变化。
+
+**双机 TP 重复启动**　原版从主机进程启动到服务就绪用了 226.28 秒，发送 81.50 GB。开启[权重缓存](GUIDE.md#cache-tp-weights-across-starts)后，重新编译的版本在已有缓存上两次用时 **51.50 秒、45.91 秒**，分别发送 1.10 GB、1.10 GB。两轮均命中 360 个分片，代码答案与基准一致。计时从副机已监听后开始，未重启系统。这里节省的是加载时间。
+
+两端需更新对应的 TP 库，并在 `-PairTP` 后加 `-TPStore`。建议每台预留至少 90 GB 额外盘空间。首次准备会更慢，开发版建前 240 个分片用了 419.46 秒。发布版复用了已扩充到 360 个分片的缓存，未单独测从空目录建满的时间。[逐次实测数据](tp-cache.csv) · [缓存机制与限制](TP.md#cached-tp-restarts)
 
 [双机 TP 构建和启动](GUIDE.md#deepseek-tensor-parallelism-with-dspark) · [详细对比](TP.md) · [逐题计时](tp-coding.csv) · [TP 补丁](tp-dspark.patch)
 

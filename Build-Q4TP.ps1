@@ -46,6 +46,18 @@ try{
         git -c core.autocrlf=false -C llama.cpp-b12973 apply "$PSScriptRoot\$part"
         if($LASTEXITCODE){throw "source patch failed for $part"}
     }
+    if($Variant -eq 'TPHost'){
+        # Reuse the peer's bounded Windows file reader without changing the coordinator's RPC protocol.
+        git -c core.autocrlf=false -C llama.cpp-b12973 apply --include=ggml/src/ggml-rpc/strix-stream.h "$PSScriptRoot\peer-stream.patch"
+        if($LASTEXITCODE){throw 'TP cache reader patch failed'}
+        Copy-Item -LiteralPath "$PSScriptRoot\tp-cache.h" -Destination llama.cpp-b12973\src\tp-cache.h
+        git -c core.autocrlf=false -C llama.cpp-b12973 apply "$PSScriptRoot\tp-store.patch"
+        if($LASTEXITCODE){throw 'TP coordinator cache patch failed'}
+    }
+    if($Variant -eq 'TPPeer'){
+        git -c core.autocrlf=false -C llama.cpp-b12973 apply "$PSScriptRoot\tp-store-peer.patch"
+        if($LASTEXITCODE){throw 'TP peer cache patch failed'}
+    }
     $build='call "%VCQ4%" >nul && cmake -S llama.cpp-b12973 -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DGGML_RPC=ON -DGGML_CCACHE=OFF >config.log 2>&1 && cmake --build build --target @TARGET@ -j 6 >build.log 2>&1'.Replace('@TARGET@',($target -join ' '))
     & cmd.exe /d /c ($build.Replace('-j 6',"-j $Jobs"))
     if($LASTEXITCODE){throw "Build failed, see $work"}
@@ -58,6 +70,11 @@ try{
         Copy-Item -LiteralPath "$PSScriptRoot\tests\index.cpp" -Destination "$work\index.cpp"
         & cmd.exe /d /c 'call "%VCQ4%" >nul && cl.exe /nologo /EHsc /O2 /std:c++17 /D_CRT_SECURE_NO_WARNINGS /Illama.cpp-b12973\src index.cpp && index.exe'
         if($LASTEXITCODE){throw "Index test failed, see $work"}
+    }
+    if($Variant -eq 'TPHost'){
+        Copy-Item -LiteralPath "$PSScriptRoot\tests\tp-store.cpp" -Destination "$work\tp-store.cpp"
+        & cmd.exe /d /c 'call "%VCQ4%" >nul && cl.exe /nologo /EHsc /O2 /std:c++17 /D_CRT_SECURE_NO_WARNINGS /Illama.cpp-b12973\src tp-store.cpp && tp-store.exe'
+        if($LASTEXITCODE){throw "TP cache test failed, see $work"}
     }
     foreach($lib in $target){Get-FileHash "$work\build\bin\$lib.dll"|Format-List}
 }finally{

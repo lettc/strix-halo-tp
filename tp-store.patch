@@ -1,0 +1,102 @@
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2901,3 +2901,24 @@
+     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
+     return backend_ctx->backend_configs[index].backend;
+ }
++
++#if defined(_WIN32) && defined(_MSC_VER)
++extern "C" __declspec(dllexport) bool strix_tp_layout(const ggml_tensor * t,ggml_tensor ** ranks,size_t * widths){
++    if(!ggml_backend_buffer_is_meta(t->buffer) || ggml_backend_meta_buffer_n_bufs(t->buffer)!=2)return false;
++    const auto split=ggml_backend_meta_get_split_state(t,false);
++    if(split.axis<0 || split.axis>GGML_BACKEND_SPLIT_AXIS_2 || split.n_segments!=1 || split.nr[0]!=1)return false;
++    const auto stride=t->nb[split.axis+1];
++    if(!stride || ggml_nbytes(t)%stride)return false;
++    widths[2]=stride;
++    for(size_t j=0;j<2;++j){
++        auto * r=ggml_backend_meta_buffer_simple_tensor(t,j);
++        if(!r || !r->buffer || !r->data || r->view_src || !ggml_is_contiguous(r) ||
++            ggml_backend_buffer_get_usage(r->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++            std::strncmp(ggml_backend_buffer_name(r->buffer),j?"RPC":"ROCm",j?3:4)!=0)return false;
++        ranks[j]=r;
++        widths[j]=r->nb[split.axis+1];
++        if(!widths[j] || widths[j]>stride || ggml_nbytes(r)!=(ggml_nbytes(t)/stride)*widths[j])return false;
++    }
++    return widths[0]+widths[1]==stride;
++}
++#endif
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -17,6 +17,7 @@
+ #include <unordered_set>
+ #if defined(_WIN32) && defined(_MSC_VER)
+ #include "strix-index.h"
++#include "tp-cache.h"
+ #endif
+ 
+ static const size_t kiB = 1024;
+@@ -1947,6 +1948,8 @@
+ #if defined(_WIN32) && defined(_MSC_VER)
+     const wchar_t * index_dir = _wgetenv(L"STRIX_RPC_INDEX");
+     size_t indexed = 0, skipped = 0, skipped_bytes = 0;
++    const auto * dual_dir=_wgetenv(L"STRIX_TP_STORE");
++    size_t tried=0, built=0, restored=0, served=0, remote=0;
+ #endif
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+@@ -2083,6 +2086,19 @@
+                     const size_t read_size      = (pad + n_size + align - 1) & ~(align - 1);
+                     const size_t buf_size       = read_size + align - 1;
+ 
++                    strix::tp_entry pair;
++                    const bool use_pair=dual_dir && *dual_dir && use_direct_io && !check_tensors &&
++                        !overlap && pair.eligible(cur,file->file_id(),weight->offs,n_size,dual_dir);
++                    if(use_pair){
++                        ++tried;
++                        if(pair.restore()){
++                            ++restored; served+=n_size; remote+=pair.sizes[1];
++                            size_done+=n_size;
++                            if(restored==1 || restored%64==0)
++                                LLAMA_LOG_INFO("TP store loaded %zu, source skipped %zu, peer bytes %zu\n",restored,served,remote);
++                            continue;
++                        }
++                    }
+                     const bool use_slot = overlap && align > 1 && cur->buffer && !cur->view_src &&
+                             n_size >= 32 * MiB && buf_size <= 1536 * MiB &&
+                             ggml_is_contiguous(cur) &&
+@@ -2159,7 +2175,12 @@
+                             LLAMA_LOG_WARN("Strix RPC pipeline: falling back to serial submission\n");
+                         }
+                     } else {
+-                        ggml_backend_tensor_set(cur, data, 0, n_size);
++                        bool saved=false;
++                        if(!use_pair || !pair.create(data,saved)){
++                            ggml_backend_tensor_set(cur, data, 0, n_size);
++                        }
++                        if(saved && (++built==1 || built%64==0))
++                            LLAMA_LOG_INFO("TP store created %zu, last rank bytes %zu + %zu\n",built,pair.sizes[0],pair.sizes[1]);
+                         if (use_slot) {
+                             read_buf.reset();
+                         }
+@@ -2176,6 +2197,7 @@
+ 
+     drain();
+ #if defined(_WIN32) && defined(_MSC_VER)
++    if(dual_dir)LLAMA_LOG_INFO("TP store final: eligible %zu, new %zu, hits %zu, source skipped %zu, peer bytes %zu\n",tried,built,restored,served,remote);
+     if (index_dir && *index_dir && (indexed || submitted)) {
+         LLAMA_LOG_INFO("Strix index: %zu/%zu hits, %zu bytes skipped\n", skipped, indexed, skipped_bytes);
+     }
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1064,7 +1064,10 @@
+ // mode must never initialize the destination or suppress a real upload.
+ static bool strix_rpc_weight_v1(ggml_tensor * tensor, const void * data, size_t size, uint64_t * hash) {
+     auto * ctx = static_cast<ggml_backend_rpc_buffer_context *>(tensor->buffer->context);
+-    if (size != ggml_nbytes(tensor) || !rpc_use_hash_cache(*ctx->dispatcher, tensor, size)) {
++    const bool complete_tp=std::getenv("STRIX_TP_FULL") && size>=(512u<<10) &&
++        ctx->dispatcher->get_send_tensor_hash() &&
++        tensor->buffer->usage==GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_is_contiguous(tensor);
++    if (size != ggml_nbytes(tensor) || (!complete_tp && !rpc_use_hash_cache(*ctx->dispatcher, tensor, size))) {
+         return false;
+     }
+     const auto wire = serialize_tensor(tensor);

@@ -17,6 +17,8 @@ param(
     [switch]$Prefetch,
     [switch]$ParallelAlloc,
     [switch]$PairTP,
+    [switch]$TPStore,
+    [string]$StorePath,
     [switch]$AutoDraft,
     [string]$Model,
     [string]$Draft,
@@ -25,6 +27,10 @@ param(
     [switch]$Preview
 )
 $ErrorActionPreference='Stop'
+if($TPStore -and !$PairTP){throw 'TPStore requires -PairTP on both hosts'}
+if($PSBoundParameters.ContainsKey('StorePath') -and (!$TPStore -or $Role -ne 'Coordinator' -or [string]::IsNullOrWhiteSpace($StorePath))){
+    throw 'StorePath requires a coordinator running -PairTP -TPStore'
+}
 if($PairTP){
     if($Role -eq 'Single' -or $StreamCache -or $Pipeline -or $StageWeights -or $DirectIO -or $AutoDraft -or $GateDraft){
         throw 'PairTP requires the dedicated peer or tensor coordinator preset'
@@ -41,7 +47,19 @@ function Invoke-TestExecutable([string]$File,[string[]]$Arguments){
     try{
         if($PairTP){
             $settings=@{STRIX_RPC_GATHER='1';GGML_CUDA_DISABLE_GRAPHS='1'}
+            $settings.STRIX_TP_FULL=if($TPStore){'1'}else{$null}
+            $settings.STRIX_TP_STORE=$null
+            if($TPStore -and $Role -eq 'Peer'){$settings.STRIX_STREAM_CACHE='1'}
             if($Role -eq 'Coordinator'){
+                if($TPStore){
+                    $path=if($StorePath){
+                        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StorePath)
+                    }else{
+                        Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'StrixTPv2'
+                    }
+                    $settings.STRIX_TP_STORE=[IO.Directory]::CreateDirectory($path).FullName
+                    Write-Host 'TP cache enabled. Allow about 81 GB of extra storage per host.'
+                }
                 $settings+=@{LLAMA_DFLASH_DEV='0';STRIX_TP_ADVANCE='1';STRIX_TP_DUPLEX='1'
                     STRIX_TP_LEAVES='1';STRIX_TP_POLL='1';STRIX_TP_ROWS42='1';STRIX_TP_BALANCE='1'}
             }

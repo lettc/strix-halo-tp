@@ -6,7 +6,9 @@
 
 ## DeepSeek on two 395s
 
-The [TP + DSpark preset](GUIDE.md#deepseek-tensor-parallelism-with-dspark) decoded the same Python and SQL answers at **about 36 tokens/s** versus **27.46 tokens/s** for our earlier two-machine layer run. Both used all six routed experts. The draft depth and execution settings also changed. Loading TP sent about 81.5 GB before the first request. For frequent restarts, try the indexed layer configuration below.
+The [TP + DSpark preset](GUIDE.md#deepseek-tensor-parallelism-with-dspark) decoded the same Python and SQL answers at **about 36 tokens/s** versus **27.46 tokens/s** for our earlier two-machine layer run. Both used all six routed experts. The draft depth and execution settings also changed.
+
+**Repeat TP starts took 51.50 s and 45.91 s** with the [weight cache](GUIDE.md#cache-tp-weights-across-starts) enabled on both PCs. Coordinator outbound traffic fell from 81.50 GB in a 226.28 s baseline to 1.10 GB and 1.10 GB. This speeds up model loading. Allow extra time for the first build and at least 90 GB of additional free space per PC. [Cache measurements](TP.md#cached-tp-restarts) · [Launch data](tp-cache.csv)
 
 [Comparison and timing breakdown](TP.md) · [Per-request data](tp-coding.csv) · [TP patch](tp-dspark.patch)
 
@@ -67,6 +69,6 @@ Use the [Windows guide](GUIDE.md) with **llama.cpp b12973**. Single-machine infe
 > [!WARNING]
 > Upstream [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/blob/b12973/tools/rpc/README.md) is experimental and insecure. Use two trusted, isolated test systems on a dedicated link. Never expose RPC to the internet, shared LANs or sensitive workloads.
 
-For low latency on a model that fits on one machine, benchmark local inference first. For frequent restarts, cached layer splitting merits a comparison. Our DeepSeek TP launch still transferred about 82 GB before the first request.
+For low latency on a model that fits on one machine, benchmark local inference first. For frequent DeepSeek restarts, compare cached layer splitting with [cached TP](TP.md#cached-tp-restarts). The latter needs extra disk space on both PCs.
 
 Independent experiment. No affiliation with AMD, ggml or the model authors. The patch is based on [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/b12973), distributed under the [MIT license](LICENSE). Model weights and vendor binaries are excluded.

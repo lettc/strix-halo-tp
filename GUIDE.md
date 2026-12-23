@@ -85,6 +85,24 @@ Once ready, run `./Benchmark.ps1 -ModelAlias tp-test -Coding -PrintAnswers` in a
 
 `-PairTP` selects a local five-position DSpark draft, minimum draft probability 0, direct I/O, lazy table loading, equal TP, F16 KV, one slot and 262144 context. It turns off HIP graph replay on both machines. The indexed prefetch path is for layer splitting. Use separate test directories and restart both processes when switching configurations. To roll back, stop the coordinator, stop the peer and use your original b12973 directories without `-PairTP`. See [shutdown](#shutdown-and-rollback).
 
+### Cache TP weights across starts
+
+Rebuild **both** TP variants above and install the four matching DLLs in the test copies. Reserve at least 90 GB free per SSD for this checkpoint, in addition to the GGUFs and any existing caches. Use private local NTFS storage with USN support on the coordinator. Keep the original GGUFs. Preparation can take longer than a normal load.
+
+Start the peer first, then the coordinator, with the variables from the previous section. Keep the peer on the isolated link.
+
+```powershell
+# Peer, elevated
+.\Start-USB4.ps1 -Role Peer -PairTP -TPStore -Bin $peerBin -Other $coordinatorIP
+
+# Coordinator
+.\Start-USB4.ps1 -Role Coordinator -Mode Tensor -PairTP -TPStore -Bin $test -Other $peerIP -Model $first -Draft $draftFile
+```
+
+The coordinator writes to `%LOCALAPPDATA%\StrixTPv2` by default. Add `-StorePath $path` on the coordinator to use a dedicated directory on another SSD. The peer uses the existing RPC disk cache. Keep both paths and user accounts consistent across launches. Look for `TP store final` in the coordinator log. The first run builds eligible entries. On the next start, check the hit count and run the [coding checks](#coding-checks). The measured checkpoint had 360 hits on a complete reload. See [timings and storage constraints](TP.md#cached-tp-restarts).
+
+Only use trusted weights and private cache directories. The manifest checksum covers metadata. A same-size corrupt peer file can still be accepted. If in doubt, stop both programs, omit `-TPStore` on both and use a known-good model and fresh RPC cache. To reclaim coordinator space, remove only the dedicated TP cache while stopped. The peer cache may be shared with other runs.
+
 ## Coding checks
 
 Use a fresh server with either preset. Run the [prompts](coding/prompts.json) in a second PowerShell.
