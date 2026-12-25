@@ -5,9 +5,13 @@ param(
     [ValidateRange(1,65535)][int]$Port=18085,
     [switch]$Soak,
     [switch]$Coding,
+    [ValidateRange(1,10)][int]$CodingPairs=1,
     [switch]$PrintAnswers
 )
 $ErrorActionPreference = 'Stop'
+if($PSBoundParameters.ContainsKey('CodingPairs') -and (!$Coding -or $Soak)){
+    throw 'CodingPairs requires -Coding without -Soak'
+}
 $cases = @(
     @{key='math'; prompt='仅输出数字。37加58等于多少？'}
     @{key='quote'; prompt='笔记本6800元每台，买3台，配送费合计150元，预算21000元。只用中文列式回答总价与余额。'}
@@ -19,7 +23,9 @@ if($Soak){
 }
 $limit = if($Soak){1050}else{256}
 if($Coding){
-    $codingCases=@($cases[0])+@(Get-Content "$PSScriptRoot/coding/prompts.json" -Raw -Encoding utf8|ConvertFrom-Json)
+    $pair=@(Get-Content "$PSScriptRoot/coding/prompts.json" -Raw -Encoding utf8|ConvertFrom-Json)
+    $codingCases=@($cases[0])+($pair*$CodingPairs)
+    if($CodingPairs -gt 1){$limit=1050}
     if($Soak){
         $cases=$codingCases+$cases
         $edit=(Get-Content "$PSScriptRoot/coding/rename.txt" -Raw -Encoding utf8).Replace("`r",'').TrimEnd()
@@ -65,6 +71,13 @@ foreach($item in $cases){
         request_seconds=[math]::Round(($t.prompt_ms+$t.predicted_ms)/1000,3)
     }
     if($Coding){
+        if($CodingPairs -gt 1){
+            $result['pair']=[int][math]::Floor($index/2)
+            $result['draft_proposed']=$t.draft_n
+            $result['draft_accepted']=$t.draft_n_accepted
+            $result['answer_sha256']=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+                [Text.Encoding]::UTF8.GetBytes($answer.Replace("`r`n","`n")))).ToLowerInvariant()
+        }
         # Surface wrappers or explanations without executing generated text.
         $result['plain_format']=switch($item.key){
             'rename' {$ok}

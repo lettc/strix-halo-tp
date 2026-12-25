@@ -19,6 +19,10 @@ In [six launches](tp-models.csv) on the two 395s, we alternated a dense Qwen3.6 
 
 ## DeepSeek on two 395s
 
+**DSpark increased TP decode throughput from 13.54 to 36.63 tokens/s (2.71×)** on three pairs of short Python and SQLite requests. With all speculative decoding disabled, TP reached **1.08×** the two-PC layer baseline of 12.53 tokens/s. The 1.6× target for TP alone remains open. [Matched comparison and CSV](TP.md#matched-dspark-comparison) · [Repeat the test](GUIDE.md#compare-dspark-on-and-off)
+
+**Why try Linux next?** [AMD documents multi-node RCCL support for Strix Halo](https://rocm.blogs.amd.com/ecosystems-and-partners/rocm-7.13-blog/README.html). Native Linux gives us a way to test GPU collectives beyond the Windows host-managed exchanges in this build. All timings here are from Windows. [What would change on Linux](TP.md#why-test-linux-next)
+
 The [TP + DSpark preset](GUIDE.md#deepseek-tensor-parallelism-with-dspark) decoded the same Python and SQL answers at **about 36 tokens/s** versus **27.46 tokens/s** for our earlier two-machine layer run. Both used all six routed experts. The draft depth and execution settings also changed.
 
 **Repeat TP starts took 51.50 s and 45.91 s** with the [weight cache](GUIDE.md#cache-tp-weights-across-starts) enabled on both PCs. Coordinator outbound traffic fell from 81.50 GB in a 226.28 s baseline to 1.10 GB and 1.10 GB. This speeds up model loading. Allow extra time for the first build and at least 90 GB of additional free space per PC. [Cache measurements](TP.md#cached-tp-restarts) · [Launch data](tp-cache.csv)

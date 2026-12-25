@@ -6,6 +6,14 @@
 
 **Qwen4 推荐单机。DeepSeek 长时间运行可试双机 TP，频繁重启可用带索引的分层模式。**
 
+## DeepSeek 双机最终对照
+
+两台机器各分配 96 GiB 显存和 32 GiB 系统内存。关闭全部投机解码时，分层为 **12.53 token/s**，张量并行为 **13.54 token/s**，提速约 **8.0%**。保持同一套张量并行配置，开启五步 DSpark 后达到 **36.63 token/s**，为关闭时的 **2.71 倍**。本版 DeepSeek V4.1 Flash 使用独立的 DSpark 草稿模型。单靠 TP 仍未达到 1.6 倍目标。
+
+三组 Python 和 SQLite 短代码题的输出逐字核对通过。开启草稿后，六次请求的累计解码时间从 63.60 秒降至 23.51 秒，服务启动多用 4.42 秒。其他任务的收益取决于草稿命中率。[测试明细](TP.md#matched-dspark-comparison) · [每题数据](tp-draft-comparison.csv) · [复测命令](GUIDE.md#compare-dspark-on-and-off)
+
+**建议下一轮在原生 Linux 上验证 RCCL。** [AMD 已为 Strix Halo 多机通信提供优化](https://rocm.blogs.amd.com/ecosystems-and-partners/rocm-7.13-blog/README.html)。本次 Windows 构建由主机调度两端的数据交换。Linux 可以进一步验证把跨机求和交给 GPU 通信库能节省多少等待。本项目还没有在 Linux 上测出可比成绩，USB4 直连的收益也需实测。
+
 ## 双机 TP 自动缓存
 
 用同一套 TPHost 和 TPPeer 库，**不带草稿模型也能建立缓存**。主副机各加 `-TPStore`，主机用 `-Model` 选择 GGUF 或第一片分卷。首次加载自动准备分片，换模型后再切回来会检查并复用已有缓存。DeepSeek 配 DSpark 沿用下方的启动方式。

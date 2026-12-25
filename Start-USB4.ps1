@@ -17,6 +17,7 @@ param(
     [switch]$Prefetch,
     [switch]$ParallelAlloc,
     [switch]$PairTP,
+    [switch]$NoDraft,
     [switch]$TPStore,
     [string]$StorePath,
     [switch]$AutoDraft,
@@ -38,13 +39,16 @@ if($TPStore){
 if($PSBoundParameters.ContainsKey('StorePath') -and (!$TPStore -or [string]::IsNullOrWhiteSpace($StorePath))){
     throw 'StorePath requires -TPStore and a nonempty directory'
 }
+if($NoDraft -and (!$PairTP -or $Role -ne 'Coordinator' -or $Draft -or $PSBoundParameters.ContainsKey('DraftDepth'))){
+    throw 'NoDraft requires the PairTP coordinator and excludes Draft and DraftDepth'
+}
 if($PairTP){
     if($Role -eq 'Single' -or $StreamCache -or $Pipeline -or $StageWeights -or $DirectIO -or $AutoDraft -or $GateDraft){
         throw 'PairTP requires the dedicated peer or tensor coordinator preset'
     }
     if($Role -eq 'Coordinator'){
-        if($Mode -ne 'Tensor' -or !$Draft -or ($PSBoundParameters.ContainsKey('DraftDepth') -and $DraftDepth -ne 5)){
-            throw 'PairTP requires -Mode Tensor and a depth-5 DSpark file via -Draft'
+        if($Mode -ne 'Tensor' -or (!$NoDraft -and !$Draft) -or ($PSBoundParameters.ContainsKey('DraftDepth') -and $DraftDepth -ne 5)){
+            throw 'PairTP requires -Mode Tensor with -NoDraft or a depth-5 DSpark file via -Draft'
         }
         $DraftDepth=5
     }elseif($Draft){throw 'Supply the draft on the coordinator only'}
@@ -183,6 +187,7 @@ if($Role -eq 'Peer'){
             $options+=@('-dev','ROCm0,RPC0','-sm','tensor','-ts','1,1','-ctk','f16','-ctv','f16','-lm',$loadMode,'-lzm','on','-fa','on')
         }
     }
+    if($NoDraft){$options+=@('--spec-type','none')}
     if($Draft){
         if($Pipeline -and $Placement -eq 'PeerFirst' -and $DraftDepth -eq 3 -and !$AutoDraft -and !$DraftOnly){
             $options+=@('--spec-type','ngram-map-k,draft-dspark',

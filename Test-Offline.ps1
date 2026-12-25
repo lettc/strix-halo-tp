@@ -23,7 +23,7 @@ try {
                 $source=($x.messages[0].content -split "`n`n",2)[1]
                 if($state.unchanged){$source}else{$source.Replace('best','winners')}
             }
-            '^只输出可' {if($x.max_tokens -ne 768){throw 'coding limit'};'def select_quotes(rows, qty, budget): return []'}
+            '^只输出可' {if(!$state.repeated -and $x.max_tokens -ne 768){throw 'coding limit'};'def select_quotes(rows, qty, budget): return []'}
             '^只输出一条' {if($state.wrapped){'explanation SELECT 1;'}else{'SELECT 1;'}}
             default {throw 'unexpected prompt'}
         }
@@ -40,6 +40,17 @@ try {
     if(($combined.workload -join ',') -ne 'math,python,sql,math,quote,checklist,guide,quote,math,rename'){throw 'combined sequence'}
     if(($state.limits -join ',') -ne '768,768,768,1050,1050,1050,1050,1050,1050,1050'){throw 'combined limits'}
     $state.Remove('limits')
+    $state.repeated=$true
+    $state.limits=[Collections.Generic.List[int]]::new()
+    $repeated=@(& .\Benchmark.ps1 -ModelAlias tp-test -Coding -CodingPairs 3)
+    if(($repeated.workload -join ',') -ne 'math,python,sql,python,sql,python,sql' -or
+       ($repeated.pair -join ',') -ne '0,1,1,2,2,3,3' -or
+       ($state.limits -join ',') -ne '768,768,768,1050,1050,1050,1050' -or
+       $repeated[0].answer_sha256 -ne 'ad48ff99415b2f007dc35b7eb553fd1eb35ebfa2f2f308acd9488eeb86f71fa8' -or
+       $repeated[1].answer_sha256 -ne $repeated[5].answer_sha256){throw 'coding pairs'}
+    $state.Remove('limits')
+    $state.Remove('repeated')
+    try{$null=& .\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak -CodingPairs 3;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'CodingPairs requires*'){throw}}
     $state.unchanged=$true
     try{$null=& .\Benchmark.ps1 -ModelAlias tp-test -Coding -Soak;throw 'rename error accepted'}catch{if($_.Exception.Message -notlike '1 basic checks failed*'){throw}}
     $state.Remove('unchanged')
@@ -91,6 +102,27 @@ try {
             if([math]::Abs($rate-[double]$row.decode_tok_s) -gt 0.0001 -or $row.match -ne 'yes'){throw 'Invalid paired TP data'}
         }
         if($pair[0].ready_s -ne $pair[1].ready_s -or [double]$pair[0].ready_s -le 0){throw 'Invalid TP startup data'}
+    }
+    $matched=@(Import-Csv .\tp-draft-comparison.csv)
+    $hashes=@{}
+    if($matched.Count -ne 18){throw 'Expected three sets of six requests'}
+    foreach($label in 'layer-none','tensor-none','tensor-dspark'){
+        $requests=@($matched|Where-Object {"$($_.split)-$($_.draft)" -eq $label})
+        if(($requests.task -join ',') -ne 'python,sql,python,sql,python,sql' -or
+           ($requests.pair -join ',') -ne '1,1,2,2,3,3' -or
+           ($requests.generated -join ',') -ne '168,121,168,121,168,121'){throw "Invalid trial $label"}
+        foreach($row in $requests){
+            if($row.answer_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+               ($hashes.ContainsKey($row.task) -and $hashes[$row.task] -ne $row.answer_sha256)){
+                throw "Output mismatch in $label"
+            }
+            $hashes[$row.task]=$row.answer_sha256
+            $accepted=[int]$row.draft_accepted
+            $proposed=[int]$row.draft_proposed
+            if([double]$row.decode_ms -le 0 -or [double]$row.prompt_ms -le 0 -or
+               $accepted -lt 0 -or $accepted -gt $proposed -or
+               (($proposed -gt 0) -ne ($label -eq 'tensor-dspark'))){throw "Invalid timings or draft counts in $label"}
+        }
     }
     $cacheRuns=Import-Csv .\tp-cache.csv
     $reloads=@($cacheRuns | Where-Object trial -like 'release-reload-*')
@@ -174,6 +206,11 @@ try {
         $fast=(& .\Start-USB4.ps1 @argsForTest -Mode Tensor -PairTP -Draft $fake.FullName) -join ' '
         $cachePath=Join-Path $tmp.FullName 'unused'
         $cached=(& .\Start-USB4.ps1 @argsForTest -Mode Tensor -PairTP -Draft $fake.FullName -TPStore -StorePath $cachePath) -join ' '
+        $control=(& .\Start-USB4.ps1 @argsForTest -PairTP -TPStore -NoDraft -StorePath $cachePath) -join ' '
+        if($control -ne (($cached -split ' --spec-type ')[0]+' --spec-type none')){throw 'PairTP changed the target setup'}
+        foreach($conflict in @(@{Draft=$fake.FullName},@{DraftDepth=5})){
+            try{& .\Start-USB4.ps1 @argsForTest -PairTP -Mode Tensor -NoDraft @conflict;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike 'NoDraft requires*'){throw}}
+        }
         if($cached -ne $fast -or (Test-Path -LiteralPath $cachePath)){throw 'TP cache preview changed arguments or wrote files'}
         $generic=(& .\Start-USB4.ps1 @argsForTest -TPStore -StorePath $cachePath) -join ' '
         if(!$generic.Contains('-sm tensor -ts 1,1') -or !$generic.Contains('-lm dio -lzm on') -or

@@ -2,6 +2,30 @@
 
 [Build and run](GUIDE.md#deepseek-tensor-parallelism-with-dspark) · [Per-request data](tp-coding.csv) · [Code fixtures](coding/prompts.json)
 
+## Matched DSpark comparison
+
+**Adding DSpark to the same TP setup raised throughput from 13.54 to 36.63 tokens/s (2.71×).** The two-PC speedup from switching from layer splitting to TP with drafting disabled was 1.08×. The 1.6× goal for that comparison would require 20.05 tokens/s. The [b12973 DeepSeek V4.1 implementation](https://github.com/ggml-org/llama.cpp/blob/b12973/src/models/deepseek41.cpp#L223-L225) uses a separate DSpark file and has no native MTP graph.
+
+| Split | Speculative mode | Python tok/s | SQLite tok/s | Combined tok/s | Decode time (s) | Ready (s) |
+|---|---|---:|---:|---:|---:|---:|
+| Layers 20/21 | None | 12.52 | 12.54 | 12.53 | 68.72 | 30.12 |
+| TP 1:1 | None | 13.58 | 13.47 | 13.54 | 63.60 | 33.28 |
+| TP 1:1 | DSpark Q8_0, depth 5 | 39.55 | 33.22 | 36.63 | 23.51 | 37.70 |
+
+[All 18 timed requests](tp-draft-comparison.csv) · [Run the comparison](GUIDE.md#compare-dspark-on-and-off)
+
+Each row covers three alternating Python/SQLite pairs after one arithmetic warm-up. Each pair produced 168 and 121 tokens, respectively. The first token of each answer belongs to prompt processing. Combined throughput is 861 divided by cumulative decode seconds. All 18 responses stopped normally and matched the reviewed answers after trimming and CRLF normalization. DSpark accepted 699 of 810 candidates (86.3%), including 414/435 for Python and 285/375 for SQLite. Including prompt processing, the two TP configurations took 68.48 and 28.37 seconds over six requests. Repeated prompts can reuse the prompt cache.
+
+Both TP runs used the same release libraries, expert split, F16 KV, disabled HIP graph replay, 360/360 weight-cache hits and a single USB4 TCP link at MTU 9000. Both processes restarted between configurations. The earlier same-day layer reference used the same hardware and workload with the indexed 20/21 preset. Each machine had 96 GiB reserved for graphics and 32 GiB for the OS. All runs used six routed experts, a 262144-token limit, one sequence, temperature zero and reasoning off. The three pairs share one server launch per configuration. These short code prompts cannot predict acceptance on long inputs, chat or other code.
+
+## Why test Linux next
+
+[AMD's ROCm 7.13 notes](https://rocm.blogs.amd.com/ecosystems-and-partners/rocm-7.13-blog/README.html) describe multi-node Strix Halo support from 7.12 and optimizations for Ethernet clusters in 7.13. Our Windows HIP build lacks the cross-process rank initialization entry point. Running native Linux with RCCL would let us measure how much of the host-side scheduling and synchronization can be avoided. The Windows tests used USB4 IP networking. We have no Linux speedup measurement for this pair.
+
+For a controlled follow-up, build b12973 with `GGML_HIP_RCCL=ON`, HIP and RPC enabled. Use two separate RPC endpoints, one per GPU, on an isolated test network. The [RPC communicator](https://github.com/ggml-org/llama.cpp/blob/b12973/ggml/src/ggml-rpc/ggml-rpc.cpp) expects both ranks to be RPC devices. Verify backend communicator selection on both servers and RCCL transport logs. Compare against pairwise communication on the same Linux setup, then repeat the layer baseline and the two TP rows. Changing only the OS would leave the current mixed local/RPC topology untested for RCCL.
+
+## Earlier builds
+
 **The original clean TP build decoded the two code answers at 35.84 tokens/s.** The earlier layer configuration reached 27.46 tokens/s on identical output. That is a 30.5% increase in decode throughput. Including prompt processing, the two requests took 12.55 s versus 14.56 s. For repeat starts, see [cached TP restarts](#cached-tp-restarts) and the [indexed layer configuration](RESULTS.md#indexed-peer-prefetch).
 
 | Configuration | Python tokens/s | SQL tokens/s | Combined tokens/s | Ready (s) |

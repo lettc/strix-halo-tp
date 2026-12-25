@@ -103,6 +103,31 @@ The coordinator writes to `%LOCALAPPDATA%\StrixTPv2` by default. Add `-StorePath
 
 Only use trusted weights and private cache directories. The manifest checksum covers metadata. A same-size corrupt peer file can still be accepted. If in doubt, stop both programs, omit `-TPStore` on both and use a known-good model and fresh RPC cache. To reclaim coordinator space, remove only the dedicated TP cache while stopped. The peer cache may be shared with other runs.
 
+### Compare DSpark on and off
+
+Use the paired builds above for **both** trials. Prepare the weight store first. Keep the same six shards, network, peer command, and cache directories. Run each coordinator command in its own session and restart the peer between trials. Use the same account for each restart. The following control keeps the shared-expert split and HIP graph settings of `-PairTP`.
+
+```powershell
+# First coordinator launch
+.\Start-USB4.ps1 -Role Coordinator -Mode Tensor -PairTP -TPStore -Bin $test -Other $peerIP -Model $first -NoDraft
+
+# Second coordinator launch, after stopping both processes and restarting the peer
+.\Start-USB4.ps1 -Role Coordinator -Mode Tensor -PairTP -TPStore -Bin $test -Other $peerIP -Model $first -Draft $draftFile
+```
+
+After each launch, check the store hits, context length and speculative mode in the log. In a second coordinator terminal, run the following block once per launch. Pair 0 is the arithmetic warm-up. Pairs 1–3 alternate Python and SQLite. The caps are 768 tokens for the first three requests and 1050 for the rest.
+
+```powershell
+$rows = @(.\Benchmark.ps1 -ModelAlias tp-test -Coding -CodingPairs 3)
+$code = @($rows | Where-Object pair -gt 0)
+$code | Format-Table pair,workload,generated,decode_ms,draft_proposed,draft_accepted
+$code | Format-List pair,workload,answer_sha256
+$tokens = ($code.generated | Measure-Object -Sum).Sum - $code.Count
+$tokens * 1000 / ($code.decode_ms | Measure-Object -Sum).Sum
+```
+
+Check that the answer hashes, token counts and stop reasons match across both runs. The hash uses UTF-8 after trimming the response and normalizing CRLF to LF. Verify nonzero draft counts in the DSpark run. Keep each run's results separately. The [paired measurements](TP.md#matched-dspark-comparison) exclude startup and prompt processing. Other requests can have very different acceptance rates.
+
 ### TP cache without a draft model
 
 Use the same b12973 **TPHost** and **TPPeer** DLLs as in the previous section. The original layer preset and the older `Tensor` build do not implement this store. If you already have the libraries from [5ca9f96](https://github.com/lettc/strix-halo-tp/commit/5ca9f968f8cdfa8c0a074d59949d26911a485630), keep them and update the scripts together.
