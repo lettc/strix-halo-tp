@@ -128,6 +128,29 @@ $tokens * 1000 / ($code.decode_ms | Measure-Object -Sum).Sum
 
 Check that the answer hashes, token counts and stop reasons match across both runs. The hash uses UTF-8 after trimming the response and normalizing CRLF to LF. Verify nonzero draft counts in the DSpark run. Keep each run's results separately. The [paired measurements](TP.md#matched-dspark-comparison) exclude startup and prompt processing. Other requests can have very different acceptance rates.
 
+#### Repeat with layers 20/21
+
+Use the [Index coordinator build](#coordinator-index) and the streaming peer build. Keep the same model, DSpark file and three-pair benchmark above. Restart both roles between trials and check that no other speculative method is active.
+
+```powershell
+# Peer, elevated
+.\Start-USB4.ps1 -Role Peer -Bin $peerTest -Other $coordinatorIP -StreamCache
+
+# Coordinator, with the Index build in $indexBin
+$layer = @{
+    Role='Coordinator'; Mode='Layer'; Placement='PeerFirst'
+    Bin=$indexBin; Other=$peerIP; Model=$first
+    DirectIO=$true; Pipeline=$true; Index=$true; Prefetch=$true; ParallelAlloc=$true
+}
+.\Start-USB4.ps1 @layer
+
+# Two independent DSpark launches with the same peer settings
+.\Start-USB4.ps1 @layer -Draft $draftFile -DraftDepth 3 -DraftOnly
+.\Start-USB4.ps1 @layer -Draft $draftFile -DraftDepth 5 -DraftOnly
+```
+
+The first launch omits the draft. Check the log for disabled speculation. The other two use only DSpark on the coordinator. Keep `-DraftOnly` at depth 3 to avoid the additional n-gram lookup path. The earlier layer results used a separate run and workload sequence.
+
 ### TP cache without a draft model
 
 Use the same b12973 **TPHost** and **TPPeer** DLLs as in the previous section. The original layer preset and the older `Tensor` build do not implement this store. If you already have the libraries from [5ca9f96](https://github.com/lettc/strix-halo-tp/commit/5ca9f968f8cdfa8c0a074d59949d26911a485630), keep them and update the scripts together.

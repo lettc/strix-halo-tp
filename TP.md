@@ -9,12 +9,18 @@
 | Split | Speculative mode | Python tok/s | SQLite tok/s | Combined tok/s | Decode time (s) | Ready (s) |
 |---|---|---:|---:|---:|---:|---:|
 | Layers 20/21 | None | 12.52 | 12.54 | 12.53 | 68.72 | 30.12 |
+| Layers 20/21 | DSpark Q8_0, depth 3 | 28.17 | 27.19 | 27.75 | 31.02 | 32.29 |
+| Layers 20/21 | DSpark Q8_0, depth 5 | 29.03 | 23.38 | 26.37 | 32.66 | 32.23 |
 | TP 1:1 | None | 13.58 | 13.47 | 13.54 | 63.60 | 33.28 |
 | TP 1:1 | DSpark Q8_0, depth 5 | 39.55 | 33.22 | 36.63 | 23.51 | 37.70 |
 
-[All 18 timed requests](tp-draft-comparison.csv) · [Run the comparison](GUIDE.md#compare-dspark-on-and-off)
+[All 30 timed requests](tp-draft-comparison.csv) · [Run the comparison](GUIDE.md#compare-dspark-on-and-off)
 
-Each row covers three alternating Python/SQLite pairs after one arithmetic warm-up. Each pair produced 168 and 121 tokens, respectively. The first token of each answer belongs to prompt processing. Combined throughput is 861 divided by cumulative decode seconds. All 18 responses stopped normally and matched the reviewed answers after trimming and CRLF normalization. DSpark accepted 699 of 810 candidates (86.3%), including 414/435 for Python and 285/375 for SQLite. Including prompt processing, the two TP configurations took 68.48 and 28.37 seconds over six requests. Repeated prompts can reuse the prompt cache.
+**Layers gained 2.22× at depth 3 and 2.10× at depth 5** relative to the same indexed layer preset with speculation disabled. Depth 5 helped Python slightly but slowed SQLite. The layer runs accepted 630/693 proposals at depth 3 (90.9%) and 697/820 at depth 5 (85.0%). Including prompt processing, the three layer configurations took 73.28, 36.29 and 37.64 seconds respectively. Both draft runs used DSpark alone, with n-gram lookup disabled.
+
+With DSpark depth 5 on both sides, TP was 38.9% faster than layers. Comparing TP depth 5 against the faster depth-3 layer run gives a 32.0% gain. The latter comparison changes both the split and draft depth. TP depth 3 was not part of this series.
+
+Each row covers three alternating Python/SQLite pairs after one arithmetic warm-up. Each pair produced 168 and 121 tokens, respectively. The first token of each answer belongs to prompt processing. Combined throughput is 861 divided by cumulative decode seconds. All 30 responses stopped normally and matched the reviewed answers after trimming and CRLF normalization. TP with DSpark accepted 699 of 810 candidates (86.3%), including 414/435 for Python and 285/375 for SQLite. Including prompt processing, the two TP configurations took 68.48 and 28.37 seconds over six requests. Repeated prompts can reuse the prompt cache.
 
 Both TP runs used the same release libraries, expert split, F16 KV, disabled HIP graph replay, 360/360 weight-cache hits and a single USB4 TCP link at MTU 9000. Both processes restarted between configurations. The earlier same-day layer reference used the same hardware and workload with the indexed 20/21 preset. Each machine had 96 GiB reserved for graphics and 32 GiB for the OS. All runs used six routed experts, a 262144-token limit, one sequence, temperature zero and reasoning off. The three pairs share one server launch per configuration. These short code prompts cannot predict acceptance on long inputs, chat or other code.
 

@@ -19,7 +19,7 @@ In [six launches](tp-models.csv) on the two 395s, we alternated a dense Qwen3.6 
 
 ## DeepSeek on two 395s
 
-**DSpark increased TP decode throughput from 13.54 to 36.63 tokens/s (2.71×)** on three pairs of short Python and SQLite requests. With all speculative decoding disabled, TP reached **1.08×** the two-PC layer baseline of 12.53 tokens/s. The 1.6× target for TP alone remains open. [Matched comparison and CSV](TP.md#matched-dspark-comparison) · [Repeat the test](GUIDE.md#compare-dspark-on-and-off)
+**DSpark increased layer throughput from 12.53 to 27.75 tokens/s (2.22×) at depth 3 and TP from 13.54 to 36.63 tokens/s (2.71×) at depth 5.** Each configuration ran three pairs of short Python and SQLite requests. With both at depth 5, TP reached 36.63 versus 26.37 tokens/s for layers (1.39×). With all speculative decoding disabled, TP reached **1.08×** the two-PC layer baseline. The 1.6× target for TP alone remains open. [Matched comparison and CSV](TP.md#matched-dspark-comparison) · [Repeat the test](GUIDE.md#compare-dspark-on-and-off)
 
 **Why try Linux next?** [AMD documents multi-node RCCL support for Strix Halo](https://rocm.blogs.amd.com/ecosystems-and-partners/rocm-7.13-blog/README.html). Native Linux gives us a way to test GPU collectives beyond the Windows host-managed exchanges in this build. All timings here are from Windows. [What would change on Linux](TP.md#why-test-linux-next)
 

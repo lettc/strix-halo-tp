@@ -8,9 +8,17 @@
 
 ## DeepSeek 双机最终对照
 
-两台机器各分配 96 GiB 显存和 32 GiB 系统内存。关闭全部投机解码时，分层为 **12.53 token/s**，张量并行为 **13.54 token/s**，提速约 **8.0%**。保持同一套张量并行配置，开启五步 DSpark 后达到 **36.63 token/s**，为关闭时的 **2.71 倍**。本版 DeepSeek V4.1 Flash 使用独立的 DSpark 草稿模型。单靠 TP 仍未达到 1.6 倍目标。
+两台机器各分配 96 GiB 显存和 32 GiB 系统内存。本版 DeepSeek V4.1 Flash 使用独立的 DSpark 草稿模型。
 
-三组 Python 和 SQLite 短代码题的输出逐字核对通过。开启草稿后，六次请求的累计解码时间从 63.60 秒降至 23.51 秒，服务启动多用 4.42 秒。其他任务的收益取决于草稿命中率。[测试明细](TP.md#matched-dspark-comparison) · [每题数据](tp-draft-comparison.csv) · [复测命令](GUIDE.md#compare-dspark-on-and-off)
+| 解码方式 | 分层 20/21 | 张量并行 1:1 |
+|---|---:|---:|
+| 关闭投机解码 | 12.53 token/s | 13.54 token/s |
+| DSpark 三步 | **27.75 token/s** | 本轮未测 |
+| DSpark 五步 | 26.37 token/s | **36.63 token/s** |
+
+分层三步的速度为关闭时的 **2.22 倍**，五步的 Python 略快，但 SQLite 较慢。张量并行五步为关闭时的 **2.71 倍**。两边都开五步时，张量并行比分层快 38.9%。对比本轮较快的分层三步，张量并行五步快 32.0%。关闭投机解码时，张量并行提速 8.0%，仍未达到 1.6 倍目标。
+
+每项配置各测三组 Python 和 SQLite 短代码题，30 份答案全部核对通过。分层开启三步草稿后，六次请求的累计解码时间从 68.72 秒降至 31.02 秒。张量并行开启五步草稿后，从 63.60 秒降至 23.51 秒。其他任务的收益取决于草稿命中率。[测试明细](TP.md#matched-dspark-comparison) · [每题数据](tp-draft-comparison.csv) · [复测命令](GUIDE.md#compare-dspark-on-and-off)
 
 **建议下一轮在原生 Linux 上验证 RCCL。** [AMD 已为 Strix Halo 多机通信提供优化](https://rocm.blogs.amd.com/ecosystems-and-partners/rocm-7.13-blog/README.html)。本次 Windows 构建由主机调度两端的数据交换。Linux 可以进一步验证把跨机求和交给 GPU 通信库能节省多少等待。本项目还没有在 Linux 上测出可比成绩，USB4 直连的收益也需实测。
 

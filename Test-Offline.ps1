@@ -105,9 +105,9 @@ try {
     }
     $matched=@(Import-Csv .\tp-draft-comparison.csv)
     $hashes=@{}
-    if($matched.Count -ne 18){throw 'Expected three sets of six requests'}
-    foreach($label in 'layer-none','tensor-none','tensor-dspark'){
-        $requests=@($matched|Where-Object {"$($_.split)-$($_.draft)" -eq $label})
+    if($matched.Count -ne 30){throw 'Expected five sets of six requests'}
+    foreach($label in 'layer-none-0','layer-dspark-3','layer-dspark-5','tensor-none-0','tensor-dspark-5'){
+        $requests=@($matched|Where-Object {"$($_.split)-$($_.draft)-$($_.draft_depth)" -eq $label})
         if(($requests.task -join ',') -ne 'python,sql,python,sql,python,sql' -or
            ($requests.pair -join ',') -ne '1,1,2,2,3,3' -or
            ($requests.generated -join ',') -ne '168,121,168,121,168,121'){throw "Invalid trial $label"}
@@ -121,7 +121,7 @@ try {
             $proposed=[int]$row.draft_proposed
             if([double]$row.decode_ms -le 0 -or [double]$row.prompt_ms -le 0 -or
                $accepted -lt 0 -or $accepted -gt $proposed -or
-               (($proposed -gt 0) -ne ($label -eq 'tensor-dspark'))){throw "Invalid timings or draft counts in $label"}
+               (($proposed -gt 0) -ne ($row.draft -eq 'dspark'))){throw "Invalid timings or draft counts in $label"}
         }
     }
     $cacheRuns=Import-Csv .\tp-cache.csv
@@ -189,6 +189,12 @@ try {
         try{& .\Start-USB4.ps1 @argsForTest -Index;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -Pipeline*'){throw}}
         try{& .\Start-USB4.ps1 @argsForTest -Prefetch;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -Index*'){throw}}
         if(!$pipe.Contains('--spec-type ngram-map-k,draft-dspark --spec-ngram-map-k-size-n 5 --spec-ngram-map-k-size-m 3')){throw 'lookup arguments'}
+        $layerControl=@{Mode='Layer';Placement='PeerFirst';DirectIO=$true;Pipeline=$true;Index=$true;Prefetch=$true;ParallelAlloc=$true}
+        $layerOff=(& .\Start-USB4.ps1 @argsForTest @layerControl) -join ' '
+        $layerOn=(& .\Start-USB4.ps1 @argsForTest @layerControl -Draft $fake.FullName -DraftDepth 5 -DraftOnly) -join ' '
+        if(!$layerOff.Contains('-sm layer -ts 20,21') -or $layerOff.Contains(' -md ') -or
+           !$layerOn.StartsWith($layerOff+' --spec-type draft-dspark ') -or !$layerOn.Contains('--spec-draft-n-max 5') -or
+           $layerOn.Contains('ngram')){throw 'Layer DSpark comparison'}
         if($direct.Contains('ngram') -or $auto.Contains('ngram')){throw 'unexpected lookup'}
         if($auto.Contains('-devd') -or !$auto.Contains('--spec-type draft-dspark')){throw 'draft placement'}
         try{& .\Start-USB4.ps1 @argsForTest -Pipeline;throw 'invalid accepted'}catch{if($_.Exception.Message -notlike '*requires -DirectIO*'){throw}}
